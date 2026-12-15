@@ -1,0 +1,696 @@
+"""Local dispatch and bounded fan-out. The registry owns model selection."""
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from . import guardrails
+from .local_config import BLOCKING_STATUSES, interface_status, read_local_config
+from .modes import compose_prompt, load_modes
+from .project_profile import is_protected_read_file, is_readonly_path, is_shared_ledger, load_profile, relative_name
+from .registry import PolicyError, candidates, check_policy, discover_clis, load_registry
+from .state import cooling, read_machine_profile, read_state, record_outcome, record_round, set_cooldown
+from . import transport_local
+from .transport_acp import kill_tree, run_acp, start_process
+
+
+def error_kind(code, stdout, stderr=""):
+    body = (stderr + "\n" + stdout).strip()
+    if not code and len(body) <= 1200 and body.startswith("{"):
+        try:
+            envelope = json.loads(body)
+            if isinstance(envelope, dict) and envelope.get("error"):
+                body = json.dumps(envelope["error"], ensure_ascii=False)
+                code = 1
+        except ValueError:
+            pass
+    if not code:
+        if len(body) > 600:
+            return None
+        # A successful answer discussing status codes is not a provider error.
+        reported = re.search(r"(?:exhausted|exceeded|reached|hit|out of|insufficient|no remaining)"
+                             r".{0,55}(?:quota|rate[ -]?limit|usage limit)|(?:quota|usage limit)"
+                             r".{0,25}(?:exhausted|exceeded|reached)|(?:额度|配额).{0,8}(?:已用完|耗尽|不足)", body, re.I)
+        if not reported and not re.match(r"(?is)^(?:(?:error|api error|http(?: error)?|status(?: code)?|resource_exhausted)"
+                        r"\s*[:=( ]*)?(?:429\b|50[23]\b|529\b|quota\b|rate[ -]?limit|too many requests"
+                        r"|service unavailable|overloaded|额度|配额|请求过于频繁)", body):
+            return None
+    if re.search(r"\b429\b|\bquota\b|rate[ -]?limit|usage limit|too many requests|额度|配额|请求过于频繁", body, re.I):
+        return "quota"
+    if re.search(r"\b(?:502|503|529)\b|overload|service unavailable|bad gateway", body, re.I):
+        return "transient"
+    return None
+
+
+def native_command(kind, executable, target, readonly, prompt):
+    model = target.get("model") if kind == "claude" else target["model"]
+    check_policy(load_registry(), kind, target.get("cliId", kind), model)
+    opts = target.get("options", {})
+    if kind == "claude":
+        args = [executable, "-p", "--output-format", "json"]
+        if model:
+            args.extend(["--model", model])
+        if opts.get("effort"):
+            args.extend(["--effort", opts["effort"]])
+        if readonly:
+            args.extend(["--tools", ""])
+        return args, prompt
+    if kind == "codex":
+        args = [executable, "exec", "-s", "read-only" if readonly else "workspace-write", "-m", model,
+                "--skip-git-repo-check"]
+        if opts.get("reasoningEffort"):
+            args.extend(["-c", "model_reasoning_effort=" + json.dumps(opts["reasoningEffort"])])
+        return [*args, "-"], prompt
+    if kind == "agy":
+        args = [executable, "--model", model, "--input-format", "stream-json", "--output-format", "stream-json"]
+        if readonly:
+            args.extend(["--mode", "plan"])
+        if opts.get("thought_level"):
+            args.extend(["--effort", opts["thought_level"]])
+        data = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+        return args, data
+    if kind == "grok":
+        args = [executable, "--model", model, "--no-subagents", "--no-memory"]
+        if readonly:
+            args.extend(["--permission-mode", "plan"])
+        return [*args, "-p", prompt], None
+    if kind == "cursor":
+        return [executable, *(["--mode", "ask"] if readonly else []), "--model", model, "-p", prompt], None
+    if kind == "kimi":
+        return [executable, *(["--plan"] if readonly else []), "--model", model, "-p", prompt], None
+    raise ValueError(f"Unknown CLI kind {kind}")
+
+
+def execute(row, executable, target, folder, prompt, readonly, job):
+    kind = row["kind"]
+    if kind == "acp" or (kind == "kimi" and readonly):
+        args = ([executable, "--plan", *row["acpArgs"]] if kind == "kimi"
+                else [executable, *row.get("args", [])])
+        opts = target.get("options", {})
+        effort = next((opts[k] for k in ("thought_level", "reasoningEffort", "thinking") if k in opts), None)
+        return run_acp(args, folder, prompt, model=target["model"], effort=effort, readonly=readonly,
+                       session_id=job.get("sessionId"), timeout=job.get("timeout", 300),
+                       write_paths=job.get("owned", []), profile=job.get("profile"))
+    if job.get("sessionId"):
+        raise ValueError("Session continuation requires ACP")
+    argv, stdin = native_command(kind, executable, target, readonly, prompt)
+    attachment = None
+    try:
+        # Windows batch shims reparse argv in cmd.exe. Keep all prompt text
+        # out of that shell, including quotes, percent expansions and newlines.
+        if os.name == "nt" and Path(executable).suffix.lower() in {".cmd", ".bat"} and stdin is None:
+            with tempfile.NamedTemporaryFile(prefix="aox-prompt-", suffix=".txt", delete=False) as f:
+                attachment = Path(f.name)
+                f.write(prompt.encode("utf-8"))
+            if re.search(r'[%!^&|<>"\r\n()]', str(attachment)):
+                raise PolicyError("Unsafe temporary path for Windows CLI shim")
+            argv[-1] = "Read and follow the UTF-8 task brief at " + str(attachment)
+        with start_process(argv, folder) as proc:
+            try:
+                out, err = proc.communicate(None if stdin is None else stdin.encode(), timeout=job.get("timeout", 300))
+            finally:
+                kill_tree(proc)
+        output, errors = out.decode(errors="replace").strip(), err.decode(errors="replace").strip()
+        code = proc.returncode
+        if kind == "claude":
+            try:
+                envelope = json.loads(output)
+            except ValueError:
+                envelope = {}
+            if isinstance(envelope, dict):
+                if envelope.get("is_error"):
+                    code = code or 1
+                if isinstance(envelope.get("result"), str):
+                    output = envelope["result"]
+        if kind == "agy":
+            for line in output.splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("event") == "result":
+                    result = event["result"]
+                    output = result.get("response") or str(result.get("error", ""))
+                    if result.get("status") == "ERROR":
+                        code = code or 1
+        return {"exitCode": code, "output": output, "stderr": errors}
+    finally:
+        if attachment:
+            attachment.unlink(missing_ok=True)
+
+
+def _uses_acp_for_role(row, registry, role):
+    if not row:
+        return False
+    kind = row.get("kind")
+    readonly = registry["roles"][role]["access"] == "read"
+    return kind == "acp" or (kind == "kimi" and readonly)
+
+
+def _check_acp_advisor_registration(registry, catalog, role, cli_id, model):
+    row = catalog.get(cli_id)
+    if role != "advisor" or not _uses_acp_for_role(row, registry, role):
+        return
+    if not any(x["model"] == model for x in registry["roles"][role]["candidates"]):
+        raise PolicyError("ACP advisor requires a registered advisor model")
+
+
+def _enforce_explicit_capability_gate(registry, role, *, provider, driver, cli_id, model, local_cfg, metrics, allow_below_floor=False):
+    from .planner import passes_niche_gate, profile_model
+
+    spec = registry["roles"][role]
+    complexity = spec.get("complexity", "low")
+    prof = profile_model(
+        registry,
+        model=model,
+        provider=provider,
+        driver=driver,
+        cli_id=cli_id,
+        transport="cli",
+        local_config=local_cfg,
+        metrics=metrics,
+    )
+    unit = {**prof, "model": model, "provider": provider, "transport": "cli"}
+    gate_ok, gate_reason = passes_niche_gate(registry, role, unit, local_config=local_cfg)
+    if not gate_ok and not allow_below_floor:
+        raise PolicyError(
+            f"{gate_reason}（显式指定模型不得绕过复杂度门禁；若确需越级执行请加 --force 或先用 aox config rate 校准能力）"
+        )
+    return prof, gate_ok, gate_reason
+
+
+def local_targets(job, registry, role, state, catalog, local_config=None, discovered=None):
+    local_cfg = read_local_config() if local_config is None else local_config
+    metrics = state["metrics"] if "metrics" in state else read_machine_profile()["metrics"]
+    raw_allow = job.get("allowBelowFloor", False)
+    if type(raw_allow) is not bool:
+        raise ValueError("allowBelowFloor must be a boolean")
+    allow_below = raw_allow
+    cli, model = job.get("cli"), job.get("model")
+    if cli:
+        if cli in registry["policies"]["forbiddenCliIds"]:
+            raise PolicyError("Forbidden CLI: " + cli)
+        row = catalog[cli]
+        provider = row.get("driverKind", row["kind"])
+        if model:
+            check_policy(registry, row["kind"], cli, model)
+            q_status, _, _ = interface_status(
+                local_cfg, provider=provider, driver=row["kind"],
+                cli_id=cli, model=model, registry=registry,
+            )
+            if q_status in BLOCKING_STATUSES:
+                return
+            prof, gate_ok, gate_reason = _enforce_explicit_capability_gate(
+                registry, role, provider=provider, driver=row["kind"], cli_id=cli,
+                model=model, local_cfg=local_cfg, metrics=metrics, allow_below_floor=allow_below,
+            )
+            _check_acp_advisor_registration(registry, catalog, role, cli, model)
+        if row["kind"] == "acp":
+            if not model or not re.fullmatch(r"[\w./:@+-]+", model):
+                raise PolicyError("An explicit ACP catalog model is required")
+            spec = registry["roles"][role]
+            matched = next((c for c in spec["candidates"] if c["model"] == model), {})
+            if role == "advisor" and not matched:
+                raise PolicyError("ACP advisor requires a registered advisor model")
+            q_status, _, _ = interface_status(
+                local_cfg, provider=provider, driver=row["kind"],
+                cli_id=cli, model=model, registry=registry,
+            )
+            use_light = bool(job.get("light") or q_status == "limited")
+            options = matched.get("options", {})
+            target = {**matched, "cliId": cli, "model": model, "quotaStatus": q_status,
+                      "capabilityGrade": prof.get("grade"),
+                      "intelligence": prof.get("effectiveIntelligence"),
+                      "capabilityScore": prof.get("effectiveIntelligence"),
+                      "inclination": prof.get("inclination"),
+                      "options": matched.get("lightOptions", options) if use_light else options}
+            if not gate_ok:
+                target["belowCapabilityFloor"] = True
+                target["forcedBelowFloor"] = True
+                target["capabilityWarning"] = f"已按 --force 强制越级执行 {model}（{gate_reason}）。"
+            if target.get("sameBrainFallback"):
+                target["disclosure"] = spec["sameBrainDisclosure"]
+            if not cooling(target, state):
+                yield target
+            return
+        if model:
+            if not re.fullmatch(r"[\w./:@+-]+", model):
+                raise PolicyError("Invalid explicit CLI model")
+            matched = next(
+                (c for c in registry["roles"][role]["candidates"] if c["cliId"] == cli and c["model"] == model),
+                {},
+            )
+            q_status, _, _ = interface_status(
+                local_cfg, provider=provider, driver=row["kind"],
+                cli_id=cli, model=model, registry=registry,
+            )
+            use_light = bool(job.get("light") or q_status == "limited")
+            base_opts = matched.get("lightOptions", matched.get("options", {})) if use_light else matched.get("options", {})
+            target = {
+                **matched,
+                "cliId": cli,
+                "model": model,
+                "options": base_opts,
+                "quotaStatus": q_status,
+                "capabilityGrade": prof.get("grade"),
+                "intelligence": prof.get("effectiveIntelligence"),
+                "capabilityScore": prof.get("effectiveIntelligence"),
+                "inclination": prof.get("inclination"),
+            }
+            if matched.get("sameBrainFallback"):
+                target["disclosure"] = registry["roles"][role]["sameBrainDisclosure"]
+            if not gate_ok:
+                target["belowCapabilityFloor"] = True
+                target["forcedBelowFloor"] = True
+                target["capabilityWarning"] = f"已按 --force 强制越级执行 {model}（{gate_reason}）。"
+            if not cooling(target, state):
+                yield target
+            return
+    if model and not cli:
+        if not re.fullmatch(r"[\w./:@+-]+", model):
+            raise PolicyError("Invalid explicit CLI model")
+        # Resolve matching CLI for bare --model BEFORE candidates() so --force works even when
+        # stronger models exist on the same machine, and honor local niche bindings + ACP advisor rules (L2).
+        from .planner import infer_brain_family, same_model
+        matched_cands = []
+        seen_cm = set()
+        # 1. Include local niche substitutes explicitly binding this model for the current role.
+        niche_cfg = local_cfg.get("niches", {}).get(role) or {}
+        for sub in niche_cfg.get("substitutes", []):
+            if sub.get("kind") or not sub.get("model") or sub.get("model") == "*":
+                continue
+            prov = sub.get("provider") or sub.get("cliId")
+            cid = sub.get("cliId") or prov
+            if prov and cid and same_model(prov, sub["model"], prov, model, registry):
+                sig = (cid, sub["model"])
+                if sig not in seen_cm:
+                    seen_cm.add(sig)
+                    matched_cands.append({
+                        "provider": prov, "cliId": cid, "model": sub["model"],
+                        "options": sub.get("options", {}),
+                        "allowBelowFloor": sub.get("allowBelowFloor") is True,
+                        "substituted": True, "nicheSource": "local_niche_substitute",
+                    })
+        # 2. Include registered candidates from this role, then across all roles.
+        for rspec in (registry["roles"][role], *[v for k, v in registry["roles"].items() if k != role]):
+            for c in rspec.get("candidates", []):
+                if same_model(c["provider"], c["model"], c["provider"], model, registry):
+                    sig = (c["cliId"], c["model"])
+                    if sig not in seen_cm:
+                        seen_cm.add(sig)
+                        matched_cands.append(c)
+        if not matched_cands and discovered:
+            fam = infer_brain_family(model, registry=registry)
+            fam_cli = {"openai": "codex", "gemini": "antigravity", "claude": "claude",
+                       "grok": "grok", "kimi": "kimi", "deepseek": "dsh", "qwen": "qwen"}.get(fam)
+            if fam_cli and fam_cli in discovered and fam_cli in catalog:
+                row = catalog[fam_cli]
+                matched_cands.append({"provider": row.get("driverKind", row["kind"]), "cliId": fam_cli, "model": model})
+        for c in matched_cands:
+            cid = c["cliId"]
+            if discovered is not None and cid not in discovered:
+                continue
+            if cid in registry["policies"]["forbiddenCliIds"]:
+                continue
+            row = catalog.get(cid)
+            if not row:
+                continue
+            _check_acp_advisor_registration(registry, catalog, role, cid, c["model"])
+            prov = c.get("provider") or row.get("driverKind", row["kind"])
+            check_policy(registry, prov, cid, c["model"])
+            check_policy(registry, row["kind"], cid, c["model"])
+            q_status, _, _ = interface_status(
+                local_cfg, provider=prov, driver=row["kind"], cli_id=cid, model=c["model"], registry=registry
+            )
+            if q_status in BLOCKING_STATUSES:
+                continue
+            eff_allow = allow_below or (c.get("allowBelowFloor") is True)
+            prof, gate_ok, gate_reason = _enforce_explicit_capability_gate(
+                registry, role, provider=prov, driver=row["kind"], cli_id=cid,
+                model=c["model"], local_cfg=local_cfg, metrics=metrics, allow_below_floor=eff_allow,
+            )
+            use_light = bool(job.get("light") or q_status == "limited")
+            base_opts = c.get("lightOptions", c.get("options", {})) if use_light else c.get("options", {})
+            target = {
+                **c,
+                "cliId": cid,
+                "model": c["model"],
+                "options": base_opts,
+                "quotaStatus": q_status,
+                "capabilityGrade": prof.get("grade"),
+                "intelligence": prof.get("effectiveIntelligence"),
+                "capabilityScore": prof.get("effectiveIntelligence"),
+                "inclination": prof.get("inclination"),
+            }
+            if c.get("sameBrainFallback"):
+                target["disclosure"] = registry["roles"][role].get("sameBrainDisclosure", "异源独立性下降")
+            if not gate_ok:
+                target["belowCapabilityFloor"] = True
+                target["forcedBelowFloor"] = True
+                target["capabilityWarning"] = f"已按 --force 强制越级执行 {c['model']}（{gate_reason}）。"
+            if not cooling(target, state):
+                yield target
+        return
+
+    scoped_discovered = ({cli: discovered[cli]} if (cli and discovered and cli in discovered) else discovered)
+    for c in candidates(registry, role, state, job.get("light", False), local_config=local_cfg, discovered=scoped_discovered):
+        if c.get("transport") in {"coordinator-native", "local"}:
+            if not cli and not model:
+                yield c
+            continue
+        if (not cli or c["cliId"] == cli) and (not model or model == c["model"]):
+            _check_acp_advisor_registration(registry, catalog, role, c["cliId"], c["model"])
+            if c.get("belowCapabilityFloor") and not allow_below and not c.get("forcedBelowFloor"):
+                raise PolicyError(
+                    f"{c.get('capabilityWarning') or (c['cliId'] + '/' + c['model'] + ' 未达到 ' + role + ' 复杂度门禁')} "
+                    "（未达复杂度门禁，禁止一般模型自动介入复杂任务；若确需越级执行请显式加 --force 或先用 aox config rate 校准能力）"
+                )
+            if c.get("belowCapabilityFloor") and allow_below and not c.get("forcedBelowFloor"):
+                c = dict(c, forcedBelowFloor=True)
+            yield c
+
+
+def prepare(job, registry, cards):
+    card = cards[job["mode"]]
+    role = job.get("role") or card["default_role"]
+    access = registry["roles"][role]["access"]
+    if card["access"] == "write" and access != "write":
+        raise PolicyError("Read-only role cannot run writable mode")
+    folder = Path(job.get("folder", ".")).resolve(strict=True)
+    if not folder.is_dir() or not isinstance(job.get("prompt"), str) or not job["prompt"].strip():
+        raise ValueError("A job needs a folder and nonempty prompt")
+    if not isinstance(job.get("timeout", 300), (float, int)) or not 0 < job.get("timeout", 300) <= 86400:
+        raise ValueError("Invalid job timeout")
+    if "allowBelowFloor" in job and type(job["allowBelowFloor"]) is not bool:
+        raise ValueError("allowBelowFloor must be a boolean")
+    profile = load_profile(folder, registry)
+    paths = job.get("writePaths", [])
+    if not isinstance(paths, list):
+        raise ValueError("writePaths must be a list")
+    names = [(folder / relative_name(p)).relative_to(profile.root).as_posix() for p in paths]
+    if card["access"] == "write":
+        guardrails.validate_write_paths([names], profile)
+    elif paths:
+        raise PolicyError("Read-only job declared writable paths")
+    workspace = guardrails.detect_workspace_kind(folder)
+    if job.get("isolation") == "worktree" and (workspace["kind"] != "git" or workspace["dirty"]):
+        raise PolicyError("Worktree job requires a clean prepared Git worktree")
+    return {**job, "folder": folder, "card": card, "role": role, "profile": profile,
+            "owned": [folder / p for p in paths], "workspace": workspace}
+
+
+def _violations(before, after, allowed, profile):
+    bad = []
+    for name in guardrails.changed_paths(before, after):
+        path = (Path(before["root"]) / name).resolve()
+        if not any(path == p or path.is_relative_to(p) for p in allowed):
+            bad.append(name)
+        elif path.is_relative_to(profile.root):
+            rel = path.relative_to(profile.root).as_posix()
+            if is_shared_ledger(rel, profile) or is_readonly_path(rel, profile) or is_protected_read_file(rel, profile):
+                bad.append(name)
+    return bad
+
+
+def dispatch(job, registry, discovered, allowed):
+    card, role, folder = job["card"], job["role"], job["folder"]
+    readonly = card["access"] == "read"
+    catalog = {row["id"]: row for row in registry["cliCatalog"]}
+    local_cfg = read_local_config()
+    attempts = []
+    diff = guardrails.collect_diff(folder, job.get("diffBase"), job["profile"]) if card["diff"] else None
+    try:
+        prompt = compose_prompt(card, job["prompt"], job["profile"], diff,
+                                job.get("round", 1), job.get("writePaths", []))
+        result = {"exitCode": 2, "output": "No available registered target", "status": "DEGRADED_START"}
+        route_role = role
+        requested = job.get("target") or {}
+        local = registry["roles"][role].get("transport") == "local" or requested.get("transport") == "local"
+        local_niche_cfg = local_cfg.get("niches", {}).get(role) if local else None
+        local_override_targets = []
+        if local:
+            if not readonly:
+                raise PolicyError("Local inference requires a read-only mode")
+            role_complexity = registry["roles"][role].get("complexity", "low")
+            gate = (registry.get("capabilityGates") or {}).get(role_complexity, {})
+            if requested.get("transport") == "local" and role_complexity != "low" and not gate.get("allowLocal", False):
+                if not job.get("allowBelowFloor"):
+                    raise PolicyError(
+                        f"本地零 Token 传输不满足 {role}（{role_complexity} 复杂度）能力门禁；"
+                        "能力一般的本地模型不得介入中高复杂度工作（若确需越级请显式传 allowBelowFloor=true）"
+                    )
+            # Shared 4-step order for local-worker: override -> live local -> fallback -> fallbackRole
+            if local_niche_cfg and local_niche_cfg.get("mode") == "override":
+                from .registry import _expand_niche_substitutes_for_cli
+                local_override_targets = _expand_niche_substitutes_for_cli(
+                    registry, role, local_niche_cfg, read_state(), local_cfg, job.get("light", False),
+                    discovered=discovered,
+                )
+        cloud_targets = []
+        if local and local_override_targets:
+            cloud_targets.extend(local_override_targets)
+        if local and not cloud_targets:
+            models = transport_local.discover_local_models(registry)
+            if requested.get("endpoint"):
+                models = [m for m in models if m["endpoint"] == requested["endpoint"]]
+            entry = transport_local.select_model(models, registry, requested.get("model") or job.get("model"),
+                                                 local_config=local_cfg)
+            if entry:
+                entry = dict(entry, draftNotice=registry["roles"][role].get("draftNotice"))
+                result = transport_local.run_local(entry, prompt, timeout=job.get("timeout", 120),
+                                                   local_config=local_cfg)
+                result["transport"] = "local"
+                attempts.append({"cliId": "local", "model": entry["model"], "exitCode": result["exitCode"]})
+            else:
+                result.update(localUnavailable=True)
+                if local_niche_cfg and local_niche_cfg.get("mode") == "fallback":
+                    from .registry import _expand_niche_substitutes_for_cli
+                    cloud_targets.extend(_expand_niche_substitutes_for_cli(
+                        registry, role, local_niche_cfg, read_state(), local_cfg, job.get("light", False),
+                        discovered=discovered,
+                    ))
+                route_role = registry["roles"][role].get("fallbackRole", role)
+                result["fallbackRole"] = route_role
+                cloud_targets.extend(local_targets(
+                    dict(job, model=None), registry, route_role, read_state(), catalog,
+                    local_config=local_cfg, discovered=discovered,
+                ))
+        elif not local:
+            cloud_targets = list(local_targets(
+                job, registry, route_role, read_state(), catalog,
+                local_config=local_cfg, discovered=discovered,
+            ))
+        elif local and local_override_targets:
+            # Append live local & fallbackRole behind override targets in case override fails or is unavailable
+            models = transport_local.discover_local_models(registry)
+            entry = transport_local.select_model(models, registry, requested.get("model") or job.get("model"),
+                                                 local_config=local_cfg)
+            if entry:
+                cloud_targets.append({"transport": "local", "model": entry["model"], "nicheSource": "local_worker"})
+            route_role = registry["roles"][role].get("fallbackRole", role)
+            cloud_targets.extend(local_targets(
+                dict(job, model=None), registry, route_role, read_state(), catalog,
+                local_config=local_cfg, discovered=discovered,
+            ))
+        from .registry import _dedupe_targets
+        cloud_targets = _dedupe_targets(cloud_targets)
+        for target in cloud_targets:
+            if target.get("transport") == "coordinator-native":
+                if not readonly:
+                    result = {
+                        "exitCode": 4,
+                        "status": "COORDINATOR_ACTION_REQUIRED",
+                        "transport": "coordinator-native",
+                        "handledByCoordinator": True,
+                        "completed": False,
+                        "substituted": True,
+                        "nicheSource": "coordinator_native",
+                        "output": target.get("substituteNote") or "该生态位已配置为 coordinator-native，写任务无法由引擎静默跳过，需主控亲自执行对应文件变更。",
+                        "substituteNote": target.get("substituteNote"),
+                    }
+                else:
+                    result = {
+                        "exitCode": 0,
+                        "status": "COORDINATOR_HANDOFF",
+                        "transport": "coordinator-native",
+                        "handledByCoordinator": True,
+                        "substituted": True,
+                        "nicheSource": "coordinator_native",
+                        "output": target.get("substituteNote") or "按本机生态位配置由主控原生能力直接承接。",
+                        "substituteNote": target.get("substituteNote"),
+                    }
+                if target.get("coordinatorCapabilityUnverified"):
+                    result["coordinatorCapabilityUnverified"] = True
+                attempts.append({"cliId": "coordinator-native", "model": "native", "exitCode": result["exitCode"]})
+                break
+            if target.get("transport") == "local":
+                if not readonly:
+                    continue
+                models = transport_local.discover_local_models(registry)
+                entry = transport_local.select_model(models, registry, target.get("model"), local_config=local_cfg)
+                if not entry:
+                    continue
+                entry = dict(entry, draftNotice=registry["roles"]["local-worker"].get("draftNotice"))
+                result = transport_local.run_local(entry, prompt, timeout=job.get("timeout", 120),
+                                                   local_config=local_cfg)
+                result.update(
+                    transport="local",
+                    substituted=bool(target.get("substituted", False)),
+                    nicheSource=target.get("nicheSource", "local_niche_substitute"),
+                    substituteNote=target.get("substituteNote"),
+                )
+                for key in ("belowCapabilityFloor", "forcedBelowFloor", "capabilityWarning"):
+                    if target.get(key):
+                        result[key] = target[key]
+                attempts.append({"cliId": "local", "model": entry["model"], "exitCode": result["exitCode"]})
+                break
+            cli, model = target["cliId"], target["model"]
+            if cli not in discovered or cooling(target, read_state()):
+                continue
+            row = catalog[cli]
+            check_policy(registry, row["kind"], cli, model)
+            executable = discovered[cli]
+            stem = Path(executable).stem.casefold()
+            for actual in catalog.values():
+                if stem in {name.casefold() for name in (*actual["find"], actual["id"], actual.get("driverKind", ""))}:
+                    check_policy(registry, actual["kind"], actual["id"], model)
+            before = guardrails.snapshot(job["profile"].root)
+            start = time.monotonic()
+            reason = None
+            try:
+                result = execute(row, executable, target, folder, prompt, readonly, job)
+            except Exception as exc:
+                # Even malformed provider output must pass the post-run audit.
+                if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                    reason = "timeout"
+                result = {"exitCode": 1, "output": str(exc)}
+            latency = round((time.monotonic() - start) * 1000)
+            after = guardrails.snapshot(job["profile"].root)
+            bad = _violations(before, after, allowed, job["profile"])
+            result.update(cliId=cli, model=model, latencyMs=latency)
+            if local and not local_override_targets:
+                result.update(localUnavailable=True, fallbackRole=route_role)
+            for key in (
+                "adaptiveDemoted", "substituted", "nicheSource", "substituteNote", "quotaStatus",
+                "capabilityGrade", "capabilityScore", "belowCapabilityFloor", "forcedBelowFloor", "capabilityWarning",
+            ):
+                if target.get(key):
+                    result[key] = target[key]
+            if "hasXTools" in target:
+                result["hasXTools"] = target["hasXTools"]
+            if target.get("sameBrainFallback"):
+                result.update(sameBrainFallback=True, disclosure=target["disclosure"])
+            attempts.append({"cliId": cli, "model": model, "exitCode": result["exitCode"]})
+            reason = reason or error_kind(result["exitCode"], result["output"], result.get("stderr", ""))
+            if bad:
+                result.update(exitCode=3, violations=bad)
+                reason = "violation"
+            record_outcome(cli + "/" + model, not reason and result["exitCode"] == 0, latency, reason)
+            if reason == "quota":
+                hits = read_machine_profile().get("metrics", {}).get(cli + "/" + model, {}).get("quotaHits", 0)
+                if hits >= 2:
+                    result["quotaHint"] = (
+                        f"该接口已累计 {hits} 次触发额度上限；若本机无此接口额度，可执行 "
+                        f"aox config quota set {cli}/{model} no_quota --auto-substitute 永久避让并设定替代生态位。"
+                    )
+            if reason not in ("transient", "quota"):
+                if reason:
+                    result["reason"] = reason
+                break
+            set_cooldown(target, reason, registry["policies"]["retryCooldownSeconds"][reason])
+            attempts[-1]["reason"] = reason
+            result.update(exitCode=result["exitCode"] or 1, reason=reason)
+            if not readonly and guardrails.changed_paths(before, after):
+                result["recoveryRequired"] = True
+                break
+            if len(attempts) > registry["roles"][route_role].get("maxRetries", len(catalog)):
+                break
+        key = uuid.uuid4().hex
+        record_round(key, {"role": role, "mode": card["id"], "round": job.get("round", 1),
+                           "attempts": attempts, "exitCode": result["exitCode"],
+                           "sessionId": result.get("sessionId")})
+        return dict(result, role=role, attempts=attempts, roundId=key)
+    finally:
+        if diff and diff.get("path"):
+            Path(diff["path"]).unlink(missing_ok=True)
+
+
+def _discovered(registry):
+    cached = {k: p for k, p in read_state()["discoveredClis"].items() if Path(p).is_file()}
+    return {**cached, **discover_clis(registry)}
+
+
+def run_job(job):
+    registry = load_registry()
+    ready = prepare(job, registry, load_modes(registry))
+    return dispatch(ready, registry, _discovered(registry), ready["owned"])
+
+
+def run_plan(plan):
+    if isinstance(plan, list):
+        plan = {"jobs": plan}
+    if not isinstance(plan.get("jobs"), list) or not plan["jobs"]:
+        raise ValueError("Plan requires nonempty jobs")
+    registry = load_registry()
+    cards, limits = load_modes(registry), registry["policies"]["maxParallel"]
+    prepared, writers, results = [], [], [None] * len(plan["jobs"])
+    for i, job in enumerate(plan["jobs"]):
+        try:
+            ready = prepare(job, registry, cards)
+        except (KeyError, ValueError, OSError, TypeError) as exc:
+            results[i] = {"exitCode": 2, "output": str(exc)}
+            continue
+        prepared.append((i, ready))
+        if ready["card"]["access"] == "write":
+            writers.append(ready)
+    if len(writers) > 1:
+        if not plan.get("contract") or not plan.get("acceptance"):
+            raise PolicyError("Parallel writers need contract and acceptance")
+        owned = []
+        for job in writers:
+            if job["workspace"]["dirty"]:
+                raise PolicyError("Parallel writers require a clean Git baseline")
+            for path in job["owned"]:
+                key = Path(str(path).casefold())
+                if any(key.is_relative_to(other) or other.is_relative_to(key) for other in owned):
+                    raise PolicyError(f"Overlapping writePaths: {path}")
+                if job["workspace"]["kind"] != "git" or job["workspace"]["oneDrive"]:
+                    if path.is_dir() or (not path.exists() and not path.suffix):
+                        raise PolicyError("Non-Git/OneDrive parallel writes require independent file paths")
+                    if job["profile"].get("allow_non_git_parallel_docs") is False:
+                        raise PolicyError("Project disables parallel document writes")
+                owned.append(key)
+            job["prompt"] += "\n" + json.dumps({k: plan[k] for k in ("contract", "acceptance")}, ensure_ascii=False)
+    discovered = _discovered(registry)
+    advisor_slots = threading.Semaphore(limits["advisor"])
+
+    def work(job, allowed):
+        if job["role"] == "advisor":
+            with advisor_slots:
+                return dispatch(job, registry, discovered, allowed)
+        return dispatch(job, registry, discovered, allowed)
+
+    # Separate read and write phases so a sibling writer cannot invalidate
+    # a read-only snapshot. In a shared workspace only group attribution is possible.
+    for access, limit in (("read", limits["readonly"]), ("write", limits["write"])):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=limit) as pool:
+            futures = {}
+            for i, job in prepared:
+                if job["card"]["access"] != access:
+                    continue
+                allowed = [p for w in writers for p in w["owned"]] if access == "write" else []
+                futures[pool.submit(work, job, allowed)] = i
+            for future in concurrent.futures.as_completed(futures):
+                i = futures[future]
+                try:
+                    results[i] = future.result()
+                except Exception as exc:
+                    results[i] = {"exitCode": 1, "output": str(exc)}
+    codes = [r["exitCode"] for r in results]
+    return {"exitCode": 3 if 3 in codes else next((c for c in codes if c), 0), "jobs": results}

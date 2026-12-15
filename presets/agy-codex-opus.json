@@ -1,0 +1,53 @@
+{
+  "schema": "aox-user-policy/4",
+  "id": "agy-codex-opus",
+  "title": "AGY + Codex 双核主力 · AGY-Claude Opus 督导策略包",
+  "description": "以 Antigravity (Gemini 4 Neon XHigh) 为全栈主控、Codex 为工程与实证主力、AGY-Claude Opus 5.5 为高复杂度精锐督导（额尽无感切 Neon 并透明标注）；禁用独立 Claude Code CLI，Cursor 通道硬锁仅允许 grok-4.7。",
+  "policies": {
+    "forbiddenDrivers": [
+      "claudeAgent"
+    ],
+    "forbiddenCliIds": [
+      "claude"
+    ],
+    "driverModelAllowlist": {
+      "cursor": [
+        "grok-4.7"
+      ]
+    }
+  },
+  "roleOverrides": {
+    "advisor": {
+      "candidates": [
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "claude-opus-5-5",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "heterogeneous": true,
+          "sameBrainFallback": false,
+          "label": "AGY-Claude Opus 5.5"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-neon",
+          "options": {
+            "thought_level": "xhigh"
+          },
+          "lightOptions": {
+            "thought_level": "high"
+          },
+          "heterogeneous": false,
+          "sameBrainFallback": true,
+          "label": "AGY Gemini 4 Neon（同脑降级）"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,1554 @@
+"""Offline tests for fleet-aware optimal collaboration planning and local quota/niche config."""
+import json
+import os
+import shutil
+import time
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+from test_aox_v4 import CLI, Fixture, dump, run
+from engine import benchmarks, local_config, planner, registry, state, transport_cli, transport_local as local
+
+
+def real_world_t3_caps(inherited_provider="antigravity", inherited_model="gemini-4-neon"):
+    return {
+        "inheritedProviderInstanceId": inherited_provider,
+        "inheritedModel": inherited_model,
+        "providers": [
+            {
+                "providerInstanceId": "codex",
+                "driverKind": "codex",
+                "canRunChildTask": True,
+                "models": [
+                    {
+                        "id": "gpt-6.3-astra",
+                        "favorite": True,
+                        "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh", "max"]}],
+                    },
+                    {
+                        "id": "gpt-6.2-sol",
+                        "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh"]}],
+                    },
+                    {
+                        "id": "gpt-6.2-astra",
+                        "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh", "max"]}],
+                    },
+                ],
+            },
+            {
+                "providerInstanceId": "claudeAgent",
+                "driverKind": "claudeAgent",
+                "canRunChildTask": False,
+                "constraints": ["Provider instance is disabled."],
+                "models": [{"id": "claude-opus-5-5"}],
+            },
+            {
+                "providerInstanceId": "cursor",
+                "driverKind": "cursor",
+                "canRunChildTask": True,
+                "models": [
+                    {"id": "default"},
+                    {
+                        "id": "grok-4.7",
+                        "favorite": True,
+                        "options": [
+                            {"id": "contextWindow", "values": ["256k", "500k"]},
+                            {"id": "fastMode", "values": [False, True]},
+                            {"id": "reasoning_effort", "values": ["low", "medium", "high", "xhigh"]},
+                        ],
+                    },
+                    {"id": "claude-opus-5-5"},
+                ],
+            },
+            {
+                "providerInstanceId": "antigravity",
+                "driverKind": "antigravity",
+                "canRunChildTask": True,
+                "models": [
+                    {
+                        "id": "gemini-4-neon",
+                        "favorite": True,
+                        "options": [{"id": "thought_level", "values": ["low", "medium", "high", "xhigh"]}],
+                    },
+                    {
+                        "id": "gemini-4-carbon",
+                        "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}],
+                    },
+                    {
+                        "id": "claude-opus-5-5",
+                        "options": [{"id": "thought_level", "values": ["low", "medium", "high"]}],
+                    },
+                ],
+            },
+            {
+                "providerInstanceId": "kimi-code",
+                "driverKind": "acpRegistry",
+                "canRunChildTask": True,
+                "models": [
+                    {
+                        "id": "kimi-code/k3.1-pro",
+                        "options": [
+                            {"id": "mode", "values": ["default", "plan"]},
+                            {"id": "thinking", "values": ["low", "high", "max"]},
+                        ],
+                    },
+                    {
+                        "id": "kimi-code/k3",
+                        "options": [
+                            {"id": "mode", "values": ["default", "plan"]},
+                            {"id": "thinking", "values": ["low", "high", "max"]},
+                        ],
+                    },
+                ],
+            },
+            {
+                "providerInstanceId": "grok",
+                "driverKind": "grok",
+                "canRunChildTask": False,
+                "constraints": ["The legacy Grok Build ACP integration was retired."],
+                "models": [],
+            },
+        ],
+    }
+
+
+class HostCliFixture(Fixture):
+    def isolated_path(self):
+        """PATH containing only mock self.bin plus git/system utilities (never host agent CLIs)."""
+        parts = [str(self.bin)]
+        if os.name == "nt":
+            git_exe = shutil.which("git")
+            if git_exe:
+                parts.append(str(Path(git_exe).parent))
+            sysroot = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+            if sysroot:
+                parts.append(str(Path(sysroot) / "System32"))
+        else:
+            if Path("/usr/bin/git").is_file():
+                parts.append("/usr/bin")
+            else:
+                git_exe = shutil.which("git")
+                if git_exe:
+                    parts.append(str(Path(git_exe).parent))
+        return os.pathsep.join(dict.fromkeys(parts))
+
+    def cli(self, *args, expect_ok=True):
+        proc = run([*CLI, *args], cwd=self.folder)
+        if expect_ok:
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+        return proc
+
+
+class TestAdaptiveTopology(HostCliFixture):
+    def test_fleet_archetypes_and_non_formulaic_workflows(self):
+        # 1. Unavailable
+        plan_none = planner.plan_collaboration(self.reg, caps={"providers": []}, local_models=[])
+        self.assertEqual(plan_none["fleet"]["archetype"], "unavailable")
+        self.assertEqual(plan_none["strategy"]["recommendedWorkflow"], [])
+
+        # 2. Local-only
+        fake_local = [{"model": "qwen3:32b", "endpoint": "http://127.0.0.1:11434", "kind": "ollama",
+                       "paramsB": 32.0, "tier": "medium", "transport": "local", "costClass": "zero-token"}]
+        plan_local = planner.plan_collaboration(self.reg, caps={"providers": []}, local_models=fake_local)
+        self.assertEqual(plan_local["fleet"]["archetype"], "local-only")
+        self.assertFalse(plan_local["fleet"]["hybridLocal"])
+        self.assertEqual(plan_local["nicheMap"]["local-worker"]["model"], "qwen3:32b")
+
+        # 3. Solo-single (only codex/gpt-6.3-astra)
+        solo_caps = {
+            "inheritedProviderInstanceId": "codex",
+            "inheritedModel": "gpt-6.3-astra",
+            "providers": [{"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6.3-astra"]}],
+        }
+        plan_solo = planner.plan_collaboration(self.reg, caps=solo_caps, local_models=[], task="系统架构设计")
+        self.assertEqual(plan_solo["fleet"]["archetype"], "solo-single")
+        self.assertEqual(plan_solo["strategy"]["taskType"], "architecture")
+        self.assertTrue(plan_solo["nicheMap"]["advisor"]["sameBrainFallback"])
+        self.assertTrue(any("马甲" in a or "同脑" in a or "异源" in a for a in plan_solo["strategy"]["avoidPatterns"]))
+
+        # 4. Solo-tiered (only antigravity with neon flagship + flash fast)
+        tiered_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [{"driverKind": "antigravity", "providerInstanceId": "antigravity",
+                           "models": ["gemini-4-neon", "gemini-3-flash"]}],
+        }
+        plan_tiered = planner.plan_collaboration(self.reg, caps=tiered_caps, local_models=[], task="多模块调研")
+        self.assertEqual(plan_tiered["fleet"]["archetype"], "solo-tiered")
+        self.assertEqual(plan_tiered["nicheMap"]["scanner"]["model"], "gemini-3-flash")
+        self.assertTrue(plan_tiered["nicheMap"]["advisor"]["sameBrainFallback"])
+
+        # 5. Dual-hetero (AGY Gemini + Codex, NO Opus/Grok/Kimi) -> true heterogeneous advisor & review!
+        dual_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-4-neon", "gemini-4-carbon"]},
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6.3-astra", "gpt-6.2-sol"]},
+            ],
+        }
+        plan_dual = planner.plan_collaboration(self.reg, caps=dual_caps, local_models=[], task="核心架构设计与重构")
+        self.assertEqual(plan_dual["fleet"]["archetype"], "dual-hetero")
+        self.assertEqual(plan_dual["nicheMap"]["advisor"]["providerInstanceId"], "codex")
+        self.assertEqual(plan_dual["nicheMap"]["advisor"]["model"], "gpt-6.3-astra")
+        self.assertTrue(plan_dual["nicheMap"]["advisor"]["heterogeneous"])
+        self.assertNotIn("sameBrainFallback", plan_dual["nicheMap"]["advisor"])
+
+        # 6. Multi-specialist + hybrid-local
+        full_caps = real_world_t3_caps()
+        plan_bulk = planner.plan_collaboration(self.reg, caps=full_caps, local_models=fake_local, task="大批量研报初筛与分类打标")
+        self.assertEqual(plan_bulk["fleet"]["archetype"], "multi-specialist")
+        self.assertTrue(plan_bulk["fleet"]["hybridLocal"])
+        self.assertEqual(plan_bulk["strategy"]["taskType"], "bulk")
+        self.assertEqual(plan_bulk["strategy"]["recommendedWorkflow"][0]["role"], "local-worker")
+
+    def test_dynamic_heterogeneity_switches_with_coordinator(self):
+        # Coordinator is Codex (openai) -> reviewer-eng & advisor must choose NON-openai heterogeneous model!
+        caps = real_world_t3_caps(inherited_provider="codex", inherited_model="gpt-6.3-astra")
+        registry.apply_preset("agy-codex-opus")
+        reg = registry.load_registry()
+        plan = planner.plan_collaboration(reg, caps=caps, local_models=[])
+        self.assertEqual(plan["fleet"]["coordinator"]["brainFamily"], "openai")
+        # Both advisor and reviewer-eng prefer heterogeneous; AGY hosts Opus (claude) and Neon (gemini)
+        self.assertNotEqual(plan["nicheMap"]["advisor"]["brainFamily"], "openai")
+        self.assertNotEqual(plan["nicheMap"]["reviewer-eng"]["brainFamily"], "openai")
+        self.assertTrue(plan["nicheMap"]["reviewer-eng"]["heterogeneous"])
+
+    def test_real_world_t3_models_and_unregistered_future_model_scoring(self):
+        registry.apply_preset("agy-codex-opus")
+        reg = registry.load_registry()
+        caps = real_world_t3_caps()
+        res = registry.resolve(reg, caps, ["advisor", "builder-deep", "scout-cn", "scout-global", "reviewer-eng"], local_models=[])
+        self.assertEqual(res["status"], "READY")
+        self.assertEqual(res["fleetArchetype"], "multi-specialist")
+        # Advisor picks the strongest heterogeneous S-tier model (gpt-6.3-astra or claude-opus-5-5)
+        self.assertIn(res["dispatchTargets"]["advisor"]["model"], {"gpt-6.3-astra", "claude-opus-5-5"})
+        self.assertTrue(res["dispatchTargets"]["advisor"]["heterogeneous"])
+        self.assertEqual(res["dispatchTargets"]["builder-deep"]["model"], "gpt-6.3-astra")
+        self.assertEqual(res["dispatchTargets"]["builder-deep"]["options"], {"reasoningEffort": "max"})
+        self.assertEqual(res["dispatchTargets"]["scout-cn"]["providerInstanceId"], "kimi-code")
+        self.assertEqual(res["dispatchTargets"]["scout-cn"]["model"], "kimi-code/k3.1-pro")
+        self.assertEqual(res["dispatchTargets"]["scout-global"]["providerInstanceId"], "cursor")
+        self.assertEqual(res["dispatchTargets"]["scout-global"]["model"], "grok-4.7")
+
+        # Unregistered brand-new model gets profiled and receives validated options (not empty {})
+        future_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": [
+                    {"id": "gpt-6.4-astra", "favorite": True,
+                     "options": [{"id": "reasoningEffort", "values": ["low", "medium", "high", "max"]}]},
+                ]},
+            ],
+        }
+        fut = registry.resolve(reg, future_caps, ["builder-deep"], local_models=[])
+        target = fut["dispatchTargets"]["builder-deep"]
+        self.assertEqual(target["model"], "gpt-6.4-astra")
+        self.assertTrue(target["adapted"])
+        self.assertEqual(target["options"], {"reasoningEffort": "high"})
+
+
+class TestLocalQuotaAndNicheConfig(HostCliFixture):
+    def test_quota_precedence_aliases_and_preset_survival(self):
+        # Exact channel/model > */model & channel/*
+        local_config.set_interface_quota("*/claude-opus-5-5", "no_quota", reason="全局无Opus", registry=self.reg)
+        local_config.set_interface_quota("claude/claude-opus-5-5", "available", reason="仅直连可用", registry=self.reg)
+        local_config.set_interface_quota("kimi-code/k3.1-pro", "no_quota", reason="K3.1无额", registry=self.reg)
+        local_config.set_interface_quota("kimi/*", "limited", reason="Kimi额度紧", registry=self.reg)
+        cfg = local_config.read_local_config()
+
+        self.assertEqual(local_config.interface_status(cfg, provider="antigravity", model="claude-opus-5-5", registry=self.reg)[0], "no_quota")
+        self.assertEqual(local_config.interface_status(cfg, provider="claudeAgent", cli_id="claude", model="claude-opus-5-5", registry=self.reg)[0], "available")
+        self.assertEqual(local_config.interface_status(cfg, provider="kimi-code", driver="acpRegistry", cli_id="kimi", model="kimi-code/k3.1-pro", registry=self.reg)[0], "no_quota")
+        self.assertEqual(local_config.interface_status(cfg, provider="kimi-code", driver="acpRegistry", cli_id="kimi", model="kimi-code/k3", registry=self.reg)[0], "limited")
+
+        # Survives preset apply & clear
+        self.cli("preset", "apply", "agy-codex-opus")
+        self.assertEqual(local_config.read_local_config()["interfaces"]["kimi/k3.1-pro"]["status"], "no_quota")
+        self.cli("preset", "clear")
+        self.assertEqual(local_config.read_local_config()["interfaces"]["kimi/k3.1-pro"]["status"], "no_quota")
+
+    def test_no_quota_and_limited_behavior_in_plan_and_resolve(self):
+        caps_path = dump(self.base / "caps.json", real_world_t3_caps())
+        self.cli("preset", "apply", "agy-codex-opus")
+
+        # Mark antigravity/claude-opus-5-5 as no_quota with --auto-substitute -> advisor binds heterogeneous Codex!
+        out = self.cli("config", "quota", "set", "antigravity/claude-opus-5-5", "no_quota",
+                       "--reason", "此账号未开Opus", "--caps", str(caps_path), "--auto-substitute")
+        self.assertIn("advisor", out["appliedSubstitutes"])
+        self.assertEqual(out["appliedSubstitutes"]["advisor"]["substitutes"][0]["provider"], "codex")
+
+        # Mark codex/gpt-6.2-sol as limited -> scanner avoids limited model in favor of abundant non-limited model
+        self.cli("config", "quota", "set", "codex/gpt-6.2-sol", "limited", "--reason", "紧张")
+        plan = self.cli("plan", "--caps", str(caps_path), "--task", "新架构设计")
+        self.assertEqual(plan["nicheMap"]["advisor"]["providerInstanceId"], "codex")
+        self.assertEqual(plan["nicheMap"]["advisor"]["nicheSource"], "local_niche_substitute")
+        self.assertTrue(plan["nicheMap"]["advisor"]["heterogeneous"])
+        self.assertNotEqual(plan["nicheMap"]["scanner"]["model"], "gpt-6.2-sol")
+        self.assertTrue(any(e["model"] == "claude-opus-5-5" and e["excludedReason"] == "no_quota"
+                            for e in plan["fleet"]["excludedAgents"]))
+
+        # Clear no_quota -> fallback mode no longer triggers because primary AGY Claude Opus is active again!
+        self.cli("config", "quota", "clear", "antigravity/claude-opus-5-5")
+        plan_restored = self.cli("plan", "--caps", str(caps_path), "--roles", "advisor")
+        self.assertNotEqual(plan_restored["nicheMap"]["advisor"]["nicheSource"], "local_niche_substitute")
+        self.assertTrue(any(a["model"] == "claude-opus-5-5" for a in plan_restored["fleet"]["activeAgents"]))
+
+    def test_niche_override_wildcard_special_targets_and_policy_redline(self):
+        caps_path = dump(self.base / "caps.json", real_world_t3_caps())
+        self.cli("preset", "apply", "agy-codex-opus")
+
+        # Active preset forbids claudeAgent -> niche set targeting claude must be rejected immediately!
+        bad = self.cli("config", "niche", "set", "advisor", "claude/claude-opus-5-5", expect_ok=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Forbidden", bad.stderr)
+
+        # Override mode pins codex/* even when Opus is available
+        self.cli("config", "niche", "set", "advisor", "codex/*", "--mode", "override", "--note", "固定由Codex督导")
+        self.cli("config", "niche", "set", "scout-global", "coordinator-native", "--mode", "override",
+                 "--note", "无Grok额度，主控直搜")
+        res = self.cli("resolve", "--input", str(caps_path), "--roles", "advisor,scout-global")
+        self.assertEqual(res["dispatchTargets"]["advisor"]["providerInstanceId"], "codex")
+        self.assertEqual(res["dispatchTargets"]["advisor"]["model"], "gpt-6.3-astra")
+        self.assertEqual(res["dispatchTargets"]["scout-global"]["transport"], "coordinator-native")
+        self.assertTrue(res["dispatchTargets"]["scout-global"]["handledByCoordinator"])
+
+        # If a substitute was saved BEFORE a strict preset is applied, applying preset later skips it safely
+        self.cli("preset", "clear")
+        self.cli("config", "niche", "set", "advisor", "cursor/claude-opus-5-5", "--mode", "override")
+        self.cli("preset", "apply", "agy-codex-opus")
+        res_safe = self.cli("resolve", "--input", str(caps_path), "--roles", "advisor")
+        self.assertNotEqual(res_safe["dispatchTargets"]["advisor"]["providerInstanceId"], "cursor")
+
+    def test_config_suggest_apply_on_dual_fleet(self):
+        # User only has AGY Gemini + Codex (no Grok, no Kimi, no Opus)
+        dual_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-4-neon"]},
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6.3-astra"]},
+            ],
+        }
+        caps_path = dump(self.base / "dual.json", dual_caps)
+        suggested = self.cli("config", "suggest", "--caps", str(caps_path), "--apply")
+        self.assertEqual(suggested["fleetArchetype"], "dual-hetero")
+        self.assertEqual(suggested["appliedSubstitutes"]["advisor"]["substitutes"][0]["provider"], "codex")
+        self.assertEqual(suggested["appliedSubstitutes"]["scout-global"]["substitutes"][0]["kind"], "coordinator-native")
+        self.assertEqual(suggested["appliedSubstitutes"]["scout-cn"]["substitutes"][0]["kind"], "coordinator-native")
+
+        shown = self.cli("config", "show")
+        self.assertIn("advisor", shown["localConfig"]["niches"])
+        self.assertIn("scout-global", shown["localConfig"]["niches"])
+
+    def test_cli_run_skips_no_quota_uses_substitute_and_emits_quota_hint(self):
+        # 1. Mock agy & codex: mark AGY Opus no_quota + bind advisor -> codex/gpt-6.3-astra
+        self.install_mock("agy", "import sys\nraise SystemExit('agy should not be called')")
+        self.install_mock("codex", "import sys\n_ = sys.stdin.read()\nprint('codex advisor ok')")
+        self.cli("config", "quota", "set", "antigravity/claude-opus-5-5", "no_quota")
+        self.cli("config", "niche", "set", "advisor", "codex/gpt-6.3-astra", "--mode", "fallback")
+        with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+            proc = run([*CLI, "run", "advise", ".", "审查架构"], cwd=self.folder)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["cliId"], "codex")
+        self.assertEqual(res["output"], "codex advisor ok")
+        self.assertTrue(res["substituted"])
+
+        # 2. coordinator-native short-circuits cleanly without invoking any CLI
+        self.cli("config", "niche", "set", "scout-global", "coordinator-native", "--mode", "override")
+        proc_nat = run([*CLI, "run", "investigate", ".", "查海外动态", "--role", "scout-global"], cwd=self.folder)
+        self.assertEqual(proc_nat.returncode, 0, proc_nat.stdout + proc_nat.stderr)
+        nat = json.loads(proc_nat.stdout)
+        self.assertEqual(nat["transport"], "coordinator-native")
+        self.assertTrue(nat["handledByCoordinator"])
+
+        # 3. Repeated 429 quota hits produce an actionable quotaHint
+        self.cli("config", "reset")
+        self.install_mock("codex", "import sys\nprint('429 quota exceeded', file=sys.stderr)\nsys.exit(1)")
+        for _ in range(2):
+            state.update_state(lambda s: s["cooldowns"].clear())
+            with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+                proc_q = run([*CLI, "run", "investigate", ".", "check", "--cli", "codex", "--model", "gpt-6.2-sol"], cwd=self.folder)
+        qres = json.loads(proc_q.stdout)
+        self.assertIn("quotaHint", qres)
+        self.assertIn("no_quota", qres["quotaHint"])
+
+
+class TestReviewRegressionGuards(HostCliFixture):
+    def test_acp_raw_forbidden_cli_id_cannot_be_bypassed(self):
+        preset = dump(self.base / "forbid-kimi-code.json", {
+            "schema": "aox-user-policy/4",
+            "id": "forbid-kimi-code",
+            "policies": {"forbiddenCliIds": ["kimi-code"]},
+        })
+        registry.apply_preset(preset)
+        reg = registry.load_registry()
+        caps = {
+            "providers": [{
+                "providerInstanceId": "kimi-code",
+                "driverKind": "acpRegistry",
+                "canRunChildTask": True,
+                "models": [{"id": "kimi-code/k3.1-pro"}],
+            }]
+        }
+        res = registry.resolve(reg, caps, ["advisor"], local_models=[])
+        self.assertEqual(res["status"], "DEGRADED_START")
+        self.assertEqual(res["missingRoles"], ["advisor"])
+        with self.assertRaises(registry.PolicyError):
+            local_config.set_niche_substitutes("advisor", ["kimi-code/k3.1-pro"], registry=reg)
+
+    def test_cli_dispatch_missing_cli_triggers_fallback_and_midflight_retry_uses_substitute(self):
+        # 1. Machine only has codex; scout-global fallback -> coordinator-native must activate when grok/cursor absent
+        self.install_mock("codex", "import sys\n_ = sys.stdin.read()\nprint('codex ok')")
+        self.cli("config", "niche", "set", "scout-global", "coordinator-native", "--mode", "fallback")
+        with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+            proc = run([*CLI, "run", "investigate", ".", "search", "--role", "scout-global"], cwd=self.folder)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["transport"], "coordinator-native")
+        self.assertEqual(res["status"], "COORDINATOR_HANDOFF")
+
+        # 2. Under agy-codex-opus preset, primary agy hits 429 mid-flight -> transitions immediately to fallback substitute codex
+        self.cli("config", "reset")
+        self.cli("preset", "apply", "agy-codex-opus")
+        self.install_mock("agy", "import sys\nprint('429 quota exceeded')\nsys.exit(1)")
+        self.cli("config", "niche", "set", "advisor", "codex/gpt-6.3-astra", "--mode", "fallback")
+        with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+            proc2 = run([*CLI, "run", "advise", ".", "design"], cwd=self.folder)
+        self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+        res2 = json.loads(proc2.stdout)
+        self.assertEqual([a["cliId"] for a in res2["attempts"]], ["antigravity", "codex"])
+        self.assertEqual(res2["output"], "codex ok")
+        self.cli("preset", "clear")
+
+    def test_writable_niche_guards_local_worker_and_coordinator_native(self):
+        # local-worker is read-only and must be rejected for writable niches
+        bad = self.cli("config", "niche", "set", "builder-fast", "local-worker", expect_ok=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Read-only", bad.stderr)
+
+        # coordinator-native on writable build must NOT falsely report exitCode 0
+        self.cli("config", "niche", "set", "builder-fast", "coordinator-native", "--mode", "override")
+        proc = run([*CLI, "run", "build", ".", "edit file", "--write-path", "a.txt"], cwd=self.folder)
+        self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["status"], "COORDINATOR_ACTION_REQUIRED")
+        self.assertFalse(res["completed"])
+
+        # Same guard inside parallel run_plan
+        plan_file = dump(self.base / "write-plan.json", {
+            "contract": "independent", "acceptance": "written",
+            "jobs": [
+                {"mode": "build", "folder": str(self.folder), "prompt": "a", "writePaths": ["a.txt"]},
+                {"mode": "build", "folder": str(self.folder), "prompt": "b", "writePaths": ["b.txt"]},
+            ],
+        })
+        proc_plan = run([*CLI, "run", "--plan", str(plan_file)], cwd=self.folder)
+        self.assertNotEqual(proc_plan.returncode, 0)
+
+    def test_state_dir_rejects_macos_onedrive2_cloud_root(self):
+        for name in ("OneDrive2-个人", "OneDrive-个人", "OneDrive - Company"):
+            unsafe = self.base / name / "aox-state"
+            with patch.dict(os.environ, {"AOX_STATE_DIR": str(unsafe)}), self.assertRaises(ValueError):
+                local_config.set_interface_quota("grok/*", "no_quota")
+            self.assertFalse(unsafe.exists())
+
+    def test_bare_host_brain_default_placeholder_and_single_family_consistency(self):
+        # Single Codex with 'default' + 'gpt-6.3-astra' must stay solo-single, NOT dual-hetero!
+        single_codex_caps = {
+            "providers": [{
+                "providerInstanceId": "codex",
+                "driverKind": "codex",
+                "canRunChildTask": True,
+                "models": [{"id": "default"}, {"id": "gpt-6.3-astra", "favorite": True}],
+            }]
+        }
+        plan_bare = planner.plan_collaboration(self.reg, caps=single_codex_caps, local_models=[], host="codex")
+        self.assertEqual(plan_bare["fleet"]["archetype"], "solo-single")
+        self.assertEqual(plan_bare["fleet"]["coordinator"]["brainFamily"], "openai")
+        self.assertTrue(plan_bare["nicheMap"]["reviewer-eng"]["sameBrainFallback"])
+        self.assertFalse(plan_bare["nicheMap"]["reviewer-eng"]["heterogeneous"])
+
+        # Without host, resolve() and plan() must both truthfully report sameBrainFallback on single-brain fleet
+        res_no_host = registry.resolve(self.reg, single_codex_caps, ["reviewer-eng"], local_models=[])
+        self.assertTrue(res_no_host["dispatchTargets"]["reviewer-eng"]["sameBrainFallback"])
+        self.assertFalse(res_no_host["dispatchTargets"]["reviewer-eng"]["heterogeneous"])
+
+        # Bare --host agy resolves to gemini, so AGY gemini-4-neon is same-brain while claude-opus-5-5 is heterogeneous
+        agy_caps = {
+            "providers": [{
+                "providerInstanceId": "antigravity",
+                "driverKind": "antigravity",
+                "models": [{"id": "gemini-4-neon", "favorite": True}, {"id": "claude-opus-5-5"}],
+            }]
+        }
+        plan_agy = planner.plan_collaboration(self.reg, caps=agy_caps, local_models=[], host="agy")
+        self.assertEqual(plan_agy["fleet"]["coordinator"]["brainFamily"], "gemini")
+        self.assertTrue(plan_agy["nicheMap"]["advisor"]["heterogeneous"])
+
+    def test_special_coordinator_override_and_blocked_local_no_keyerror(self):
+        caps = real_world_t3_caps()
+        caps.pop("inheritedProviderInstanceId")
+        caps.pop("inheritedModel")
+        self.cli("config", "niche", "set", "coordinator", "coordinator-native", "--mode", "override")
+        plan = planner.plan_collaboration(self.reg, caps=caps, local_models=[])
+        self.assertEqual(plan["nicheMap"]["coordinator"]["transport"], "coordinator-native")
+
+        # Disabled local model sharing a registered model name must not crash suggest_substitutes
+        self.cli("config", "reset")
+        self.cli("config", "quota", "set", "local/*", "disabled")
+        colliding_local = [{"model": "claude-opus-5-5", "endpoint": "http://127.0.0.1:11434", "kind": "ollama",
+                            "paramsB": 70.0, "tier": "large", "transport": "local", "costClass": "zero-token"}]
+        plan2 = planner.plan_collaboration(self.reg, caps={"providers": []}, local_models=colliding_local)
+        self.assertEqual(plan2["fleet"]["archetype"], "unavailable")
+        self.assertTrue(any(e["excludedReason"] == "disabled" for e in plan2["fleet"]["excludedAgents"]))
+
+    def test_unconfirmed_acp_cli_never_fabricates_model_id(self):
+        self.install_mock("gemini", "print('acp')")
+        with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+            plan = self.cli("plan")
+            suggest = self.cli("config", "suggest", "--apply")
+        self.assertTrue(any(u["cliId"] == "gemini" for u in plan["fleet"]["unconfirmedChannels"]))
+        self.assertFalse(any(a["model"] == "gemini-acp" for a in plan["fleet"]["activeAgents"]))
+        for binding in suggest["appliedSubstitutes"].values():
+            for sub in binding["substitutes"]:
+                self.assertNotEqual(sub.get("model"), "gemini-acp")
+
+    def test_wildcard_and_slash_model_parity_between_plan_and_cli(self):
+        self.cli("config", "niche", "set", "builder-fast", "codex/*", "--mode", "override")
+        self.cli("config", "niche", "set", "scout-cn", "kimi-code/k3.1-pro", "--mode", "override")
+        cands_fast = list(registry.candidates(self.reg, "builder-fast", state.read_state()))
+        self.assertEqual(cands_fast[0]["model"], "gpt-6.2-sol")
+        cands_cn = list(registry.candidates(self.reg, "scout-cn", state.read_state()))
+        self.assertEqual(cands_cn[0]["model"], "kimi-code/k3.1-pro")
+        self.assertEqual(cands_cn[0]["options"].get("thinking"), "high")
+
+    def test_local_quota_blocks_standalone_local_and_local_worker_fallback_parity(self):
+        fake_local = [{"model": "qwen3:32b", "endpoint": "http://127.0.0.1:11434", "kind": "ollama",
+                       "paramsB": 32.0, "tier": "medium", "transport": "local", "costClass": "zero-token"}]
+        self.cli("config", "quota", "set", "local/*", "disabled")
+        self.assertIsNone(local.select_model(fake_local, self.reg))
+        with self.assertRaises(registry.PolicyError):
+            local.run_local(fake_local[0], "hello")
+
+        # When local is offline, local-worker's explicit fallback substitute runs before generic scanner!
+        self.cli("config", "reset")
+        self.install_mock("codex", "import sys\n_ = sys.stdin.read()\nprint('local fallback ok')")
+        self.cli("config", "niche", "set", "local-worker", "codex/gpt-6.3-astra", "--mode", "fallback")
+        with patch.object(local, "discover_local_models", return_value=[]):
+            with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+                res = transport_cli.run_job(dict(mode="investigate", role="local-worker",
+                                                 folder=str(self.folder), prompt="triage"))
+        self.assertEqual(res["exitCode"], 0)
+        self.assertEqual(res["model"], "gpt-6.3-astra")
+        self.assertTrue(res["localUnavailable"])
+
+    def test_cooling_primary_triggers_fallback_and_secondary_quota_no_self_substitute(self):
+        caps = real_world_t3_caps()
+        # Add another claude flagship on AGY to prove cooling primary is NOT masked by sibling flagship
+        caps["providers"][3]["models"].append({"id": "claude-opus-5"})
+        caps_path = dump(self.base / "sibling.json", caps)
+        self.cli("config", "niche", "set", "advisor", "codex/gpt-6.3-astra", "--mode", "fallback")
+        state.set_cooldown({"cliId": "antigravity", "model": "claude-opus-5-5"}, "quota", 120)
+        res = registry.resolve(self.reg, caps, ["advisor"], local_models=[])
+        self.assertEqual(res["dispatchTargets"]["advisor"]["providerInstanceId"], "codex")
+        self.assertEqual(res["dispatchTargets"]["advisor"]["nicheSource"], "local_niche_substitute")
+
+        # Blocking secondary gpt-6.2-astra when primary gpt-6.3-astra is active must NOT auto-write self-substitute
+        state.update_state(lambda s: s["cooldowns"].clear())
+        self.cli("config", "reset")
+        out = self.cli("config", "quota", "set", "codex/gpt-6.2-astra", "no_quota",
+                       "--caps", str(caps_path), "--auto-substitute")
+        self.assertNotIn("builder-deep", out["appliedSubstitutes"])
+        deep_row = next(r for r in out["affectedNiches"] if r["role"] == "builder-deep")
+        self.assertTrue(deep_row["primaryActive"])
+        self.assertFalse(deep_row["needsSubstitute"])
+
+    def test_quota_set_invalid_caps_no_partial_write_and_review_alias_workflow(self):
+        bad_caps = self.base / "broken.json"
+        bad_caps.write_text("{not valid json", encoding="utf-8")
+        proc = self.cli("config", "quota", "set", "grok/*", "no_quota", "--caps", str(bad_caps), expect_ok=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(local_config.read_local_config()["interfaces"], {})
+
+        # review alias still populates recommendedWorkflow AND limited warning is truthful when only limited exists
+        solo_limited = {
+            "inheritedProviderInstanceId": "codex",
+            "inheritedModel": "gpt-6.3-astra",
+            "providers": [{"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6.3-astra"]}],
+        }
+        self.cli("config", "quota", "set", "codex/gpt-6.3-astra", "limited")
+        caps_path = dump(self.base / "solo-limited.json", solo_limited)
+        plan = self.cli("plan", "--caps", str(caps_path), "--roles", "review,scanner", "--task-type", "review")
+        self.assertTrue(plan["strategy"]["recommendedWorkflow"])
+        self.assertEqual(plan["strategy"]["recommendedWorkflow"][0]["role"], "reviewer-eng")
+        self.assertTrue(any("仍承担轻任务" in w for w in plan["strategy"]["quotaWarnings"]))
+
+    def test_round2_placeholder_hetero_offline_local_fallback_and_dedupe(self):
+        # 1. Placeholder cursor/default + real codex/gpt-6.3-astra must NOT treat cursor/default as heterogeneous!
+        mixed_placeholder_caps = {
+            "inheritedProviderInstanceId": "codex",
+            "inheritedModel": "gpt-6.3-astra",
+            "providers": [
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6.3-astra"]},
+                {"driverKind": "cursor", "providerInstanceId": "cursor", "models": ["default"]},
+            ],
+        }
+        plan_mix = planner.plan_collaboration(self.reg, caps=mixed_placeholder_caps, local_models=[])
+        self.assertEqual(plan_mix["fleet"]["archetype"], "solo-single")
+        self.assertEqual(plan_mix["nicheMap"]["reviewer-eng"]["providerInstanceId"], "codex")
+        self.assertTrue(plan_mix["nicheMap"]["reviewer-eng"]["sameBrainFallback"])
+
+        # Two placeholders alone must stay solo-single (auto), NEVER dual-hetero
+        two_placeholders = {
+            "providers": [
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["default"]},
+                {"driverKind": "cursor", "providerInstanceId": "cursor", "models": ["default"]},
+            ],
+        }
+        self.assertEqual(planner.plan_collaboration(self.reg, caps=two_placeholders, local_models=[])["fleet"]["archetype"], "solo-single")
+
+        # 2. Offline local-worker fallback on scout-global (requires --force since scout-global is medium) must still reach dynamic Codex adaptation
+        self.cli("config", "reset")
+        self.install_mock("codex", "import sys\n_ = sys.stdin.read()\nprint('dynamic codex ok')")
+        bad_lw = self.cli("config", "niche", "set", "scout-global", "local-worker", "--mode", "fallback", expect_ok=False)
+        self.assertNotEqual(bad_lw.returncode, 0)
+        self.cli("config", "niche", "set", "scout-global", "local-worker", "--mode", "fallback", "--force")
+        with patch.object(local, "discover_local_models", return_value=[]):
+            with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+                res = transport_cli.run_job(dict(mode="investigate", role="scout-global",
+                                                 folder=str(self.folder), prompt="search"))
+        self.assertEqual(res["exitCode"], 0)
+        self.assertEqual(res["cliId"], "codex")
+        self.assertEqual(res["output"], "dynamic codex ok")
+
+        # 3. local-worker fallback overlapping scanner must NOT retry the same cooled model twice
+        self.cli("config", "reset")
+        self.install_mock("codex", "import sys\nprint('429 quota exceeded', file=sys.stderr)\nsys.exit(1)")
+        self.cli("config", "niche", "set", "local-worker", "codex/gpt-6.2-sol", "--mode", "fallback")
+        with patch.object(local, "discover_local_models", return_value=[]):
+            with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+                res2 = transport_cli.run_job(dict(mode="investigate", role="local-worker",
+                                                  folder=str(self.folder), prompt="triage"))
+        self.assertEqual(len(res2["attempts"]), 1)
+        self.assertEqual(res2["attempts"][0]["model"], "gpt-6.2-sol")
+
+
+class TestModelCapabilityAssessmentAndGates(HostCliFixture):
+    def test_weak_heterogeneous_models_never_hijack_complex_niches(self):
+        # One S-tier flagship (gemini-4-neon) + three mediocre/fast heterogeneous models
+        caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity",
+                 "models": [{"id": "gemini-4-neon", "favorite": True}, {"id": "gemini-3-flash"}]},
+                {"driverKind": "claudeAgent", "providerInstanceId": "claudeAgent",
+                 "models": [{"id": "claude-haiku-5-5"}]},
+                {"driverKind": "codex", "providerInstanceId": "codex",
+                 "models": [{"id": "gpt-6-luna"}]},
+                {"driverKind": "acpRegistry", "providerInstanceId": "kimi-code",
+                 "models": [{"id": "kimi-code/k3"}]},
+            ],
+        }
+        plan = planner.plan_collaboration(self.reg, caps=caps, local_models=[], task="核心系统架构设计")
+        self.assertEqual(plan["fleet"]["highCapableBrainFamilies"], ["gemini"])
+        self.assertEqual(plan["fleet"]["complexReadiness"], "single-brain")
+        self.assertIn("单强核主导", plan["strategy"]["name"])
+        # Complex niches MUST stay on gemini-4-neon, NEVER handed to haiku/luna/k3 just for heterogeneity!
+        for complex_role in ("advisor", "builder-deep", "reviewer-eng", "writer"):
+            target = plan["nicheMap"][complex_role]
+            self.assertEqual(target["model"], "gemini-4-neon", f"{complex_role} picked {target['model']}")
+            self.assertFalse(target.get("belowCapabilityFloor", False))
+        self.assertTrue(plan["nicheMap"]["advisor"]["sameBrainFallback"])
+        self.assertTrue(plan["nicheMap"]["advisor"].get("blockedWeakModels"))
+        # Meanwhile specialized medium/low niches still use the right lightweight/specialized models
+        self.assertEqual(plan["nicheMap"]["scout-cn"]["model"], "kimi-code/k3")
+        self.assertIn(plan["nicheMap"]["scanner"]["model"], {"gemini-3-flash", "claude-haiku-5-5", "gpt-6-luna"})
+
+    def test_best_model_gets_most_suitable_important_niche(self):
+        caps = real_world_t3_caps()
+        self.cli("preset", "apply", "agy-codex-opus")
+        reg = registry.load_registry()
+        plan = planner.plan_collaboration(reg, caps=caps, local_models=[])
+        niche = plan["nicheMap"]
+        # S-tier heterogeneous advisor + coding champion on builder-deep/reviewer-eng + strong writing model on writer
+        self.assertIn(niche["advisor"]["model"], {"gpt-6.3-astra", "claude-opus-5-5"})
+        self.assertEqual(niche["advisor"]["capabilityGrade"], "S")
+        self.assertEqual(niche["builder-deep"]["model"], "gpt-6.3-astra")
+        self.assertIn(niche["writer"]["model"], {"gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"})
+        self.assertEqual(niche["writer"]["capabilityGrade"], "S")
+        self.assertEqual(niche["reviewer-eng"]["model"], "gpt-6.3-astra")
+        self.assertEqual(niche["scout-global"]["model"], "grok-4.7")
+        # Pure adversarial review prefers a much higher-intelligence heterogeneous model (S-tier) over a B-tier tag match
+        self.assertEqual(niche["reviewer-red"]["capabilityGrade"], "S")
+        self.assertTrue(niche["reviewer-red"]["heterogeneous"])
+        self.assertEqual(niche["scout-cn"]["model"], "kimi-code/k3.1-pro")
+        # Low-complexity scanner saves S-tier flagships by picking a lighter model (B/C tier)
+        self.assertNotEqual(niche["scanner"]["capabilityGrade"], "S")
+
+    def test_all_weak_fleet_degrades_transparently_and_refuses_auto_bind_to_complex(self):
+        weak_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-3-flash",
+            "providers": [
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-3-flash"]},
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6-luna"]},
+            ],
+        }
+        caps_path = dump(self.base / "weak.json", weak_caps)
+        plan = self.cli("plan", "--caps", str(caps_path), "--task", "复杂架构重构")
+        self.assertEqual(plan["fleet"]["complexReadiness"], "none")
+        self.assertTrue(plan["nicheMap"]["advisor"]["belowCapabilityFloor"])
+        self.assertIn("capabilityWarning", plan["nicheMap"]["advisor"])
+
+        # config suggest must NOT auto-bind weak models into high-complexity niches
+        sug = self.cli("config", "suggest", "--caps", str(caps_path), "--apply")
+        for high_role in ("advisor", "builder-deep", "reviewer-eng", "writer", "coordinator"):
+            self.assertNotIn(high_role, sug["appliedSubstitutes"])
+
+    def test_assess_local_rating_calibration_and_runtime_penalty(self):
+        caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity",
+                 "models": ["gemini-4-neon", "gemini-3-flash"]},
+                {"driverKind": "codex", "providerInstanceId": "codex",
+                 "models": ["gpt-6.3-astra"]},
+                {"driverKind": "acme", "providerInstanceId": "acme",
+                 "models": ["super-v9"]},
+            ],
+        }
+        caps_path = dump(self.base / "assess.json", caps)
+
+        # 1. Unknown model starts conservative (B/medium, blocked from high niches)
+        rep1 = self.cli("assess", "--caps", str(caps_path))
+        self.assertIn("antigravity/gemini-4-neon", rep1["tiers"]["complexReady"])
+        self.assertIn("codex/gpt-6.3-astra", rep1["tiers"]["complexReady"])
+        self.assertIn("antigravity/gemini-3-flash", rep1["tiers"]["lightOnly"])
+        self.assertIn("acme/super-v9", rep1["tiers"]["standardReady"])
+        acme_row = next(r for r in rep1["rankings"] if r["key"] == "acme/super-v9")
+        self.assertTrue(acme_row["unassessed"])
+        self.assertIn("advisor", acme_row["blockedComplexNiches"])
+
+        # 2. User calibrates unknown model as S-tier high-complexity flagship -> wins advisor!
+        self.cli("config", "rate", "set", "acme/super-v9", "--intelligence", "99",
+                 "--tendencies", "reasoning=99,coding=99,writing=95", "--reason", "新模型实测封神")
+        rep2 = self.cli("assess", "--caps", str(caps_path))
+        self.assertIn("acme/super-v9", rep2["tiers"]["complexReady"])
+        self.assertEqual(rep2["bestForEachNiche"]["advisor"]["assigned"], "acme/super-v9")
+
+        # 3. User downgrades gpt-6.3-astra due to perceived regression -> evicted from complex work in BOTH plan & CLI!
+        self.cli("config", "rate", "set", "codex/gpt-6.3-astra", "--grade", "C", "--max-complexity", "low",
+                 "--reason", "近期降智，禁入复杂工作")
+        plan_down = self.cli("plan", "--caps", str(caps_path), "--roles", "builder-deep,reviewer-eng")
+        self.assertNotEqual(plan_down["nicheMap"]["builder-deep"]["model"], "gpt-6.3-astra")
+        self.assertNotEqual(plan_down["nicheMap"]["reviewer-eng"]["model"], "gpt-6.3-astra")
+        cli_cands = list(registry.candidates(self.reg, "builder-deep", state.read_state()))
+        self.assertNotEqual(cli_cands[0]["model"], "gpt-6.3-astra")
+
+        # 4. Runtime failure metrics degrade effective intelligence in assess
+        self.cli("config", "rate", "clear", "codex/gpt-6.3-astra")
+        for _ in range(2):
+            state.record_outcome("codex/gpt-6.3-astra", False, 500, "timeout")
+        rep3 = self.cli("assess", "--caps", str(caps_path))
+        codex_row = next(r for r in rep3["rankings"] if r["key"] == "codex/gpt-6.3-astra")
+        self.assertEqual(codex_row["runtimeHealth"], "degraded")
+        self.assertEqual(codex_row["runtimePenalty"], -12)
+
+    def test_niche_set_enforces_complexity_floor_unless_forced(self):
+        # Weak model rejected for high-complexity advisor by default
+        bad_weak = self.cli("config", "niche", "set", "advisor", "codex/gpt-6-luna", expect_ok=False)
+        self.assertNotEqual(bad_weak.returncode, 0)
+        self.assertIn("复杂度", bad_weak.stderr)
+
+        # local-worker rejected for high-complexity advisor by default
+        bad_local = self.cli("config", "niche", "set", "advisor", "local-worker", expect_ok=False)
+        self.assertNotEqual(bad_local.returncode, 0)
+
+        # local-worker allowed for low-complexity scanner WITHOUT --force
+        ok_scan = self.cli("config", "niche", "set", "scanner", "local-worker")
+        self.assertEqual(ok_scan["binding"]["substitutes"][0]["kind"], "local-worker")
+
+        # --force explicitly allows override and records allowBelowFloor
+        forced = self.cli("config", "niche", "set", "advisor", "codex/gpt-6-luna", "--force")
+        self.assertTrue(forced["binding"]["substitutes"][0]["allowBelowFloor"])
+
+    def test_v420_review_hardening_all_ten_boundaries(self):
+        # H1: explicit --cli/--model and target.transport=local cannot bypass complexity gate without --force
+        self.install_mock("codex", "import sys\n_ = sys.stdin.read()\nprint('ran')")
+        with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+            bad_explicit = run([*CLI, "run", "advise", ".", "arch", "--cli", "codex", "--model", "gpt-6-luna"], cwd=self.folder)
+            self.assertNotEqual(bad_explicit.returncode, 0)
+            self.assertIn("复杂度门禁", bad_explicit.stderr)
+            ok_forced = run([*CLI, "run", "advise", ".", "arch", "--cli", "codex", "--model", "gpt-6-luna", "--force"], cwd=self.folder)
+            self.assertEqual(ok_forced.returncode, 0, ok_forced.stdout + ok_forced.stderr)
+            forced_res = json.loads(ok_forced.stdout)
+            self.assertTrue(forced_res["belowCapabilityFloor"])
+            self.assertTrue(forced_res["forcedBelowFloor"])
+        with self.assertRaises(registry.PolicyError):
+            transport_cli.run_job({
+                "mode": "review", "role": "reviewer-eng", "folder": str(self.folder),
+                "prompt": "audit", "target": {"transport": "local"},
+            })
+
+        # H2: (a) claude-only CLI picks top-ranked Opus for writer over Sonnet;
+        #     (b) builder-deep stops cleanly after qualified candidates 503 instead of spilling to below-floor models
+        self.cli("config", "reset")
+        discovered_claude = {"claude": "/fake/claude"}
+        writer_cands = list(registry.candidates(self.reg, "writer", state.read_state(), discovered=discovered_claude))
+        self.assertEqual(writer_cands[0]["model"], "claude-opus-5-5")
+        self.assertFalse(writer_cands[0].get("belowCapabilityFloor", False))
+
+        # Downgrade gpt-6.2-sol to C/low so only Astras qualify on builder-deep -> 503 must NOT spill to Sol!
+        self.cli("config", "rate", "set", "codex/gpt-6.2-sol", "--grade", "C", "--max-complexity", "low")
+        self.install_mock("codex", "import sys\nprint('503 service unavailable', file=sys.stderr)\nsys.exit(1)")
+        with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+            res_deep = transport_cli.run_job({
+                "mode": "build", "role": "builder-deep", "folder": str(self.folder),
+                "prompt": "refactor", "writePaths": ["out.py"],
+            })
+        self.assertNotEqual(res_deep["exitCode"], 0)
+        self.assertNotIn("gpt-6.2-sol", [a["model"] for a in res_deep["attempts"]])
+
+        # H3: distilled / mini / lite variants NEVER get flagship high-complexity qualification
+        for weak_variant in ("deepseek-r1-distill-qwen-1.5b", "gpt-6.3-astra-mini", "gemini-pro-lite"):
+            prof = planner.profile_model(self.reg, model=weak_variant, provider="test", driver="test")
+            self.assertEqual(prof["grade"], "C", weak_variant)
+            self.assertEqual(prof["maxComplexity"], "low", weak_variant)
+
+        # H4: coordinator-native override skipped when actual coordinator is weak (Luna) and qualified Neon exists
+        self.cli("config", "reset")
+        self.cli("config", "niche", "set", "advisor", "coordinator-native", "--mode", "override")
+        weak_coord_caps = {
+            "inheritedProviderInstanceId": "codex",
+            "inheritedModel": "gpt-6-luna",
+            "providers": [
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6-luna"]},
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-4-neon"]},
+            ],
+        }
+        plan_h4 = planner.plan_collaboration(self.reg, caps=weak_coord_caps, local_models=[], task="系统架构设计")
+        self.assertEqual(plan_h4["nicheMap"]["advisor"]["model"], "gemini-4-neon")
+
+        # M1: when ALL models fail gate (Kimi K3.1 Pro 82 vs Gemini 3 Flash 68), pick stronger Kimi over weaker heterogeneous Flash
+        self.cli("config", "reset")
+        m1_caps = {
+            "inheritedProviderInstanceId": "kimi-code",
+            "inheritedModel": "kimi-code/k3.1-pro",
+            "providers": [
+                {"driverKind": "acpRegistry", "providerInstanceId": "kimi-code", "models": ["kimi-code/k3.1-pro"]},
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-3-flash"]},
+            ],
+        }
+        plan_m1 = planner.plan_collaboration(self.reg, caps=m1_caps, local_models=[])
+        self.assertEqual(plan_m1["nicheMap"]["advisor"]["model"], "kimi-code/k3.1-pro")
+        self.assertTrue(plan_m1["nicheMap"]["advisor"]["belowCapabilityFloor"])
+
+        # M2: model with intelligence=86 but all tendencies=75 (<80 minTrait) qualifies for 0 high niches -> NOT dual-hetero
+        self.cli("config", "rate", "set", "acme/mid75", "--intelligence", "86",
+                 "--tendencies", "reasoning=75,coding=75,writing=75")
+        m2_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-4-neon"]},
+                {"driverKind": "acme", "providerInstanceId": "acme", "models": ["mid75"]},
+            ],
+        }
+        plan_m2 = planner.plan_collaboration(self.reg, caps=m2_caps, local_models=[], task="架构设计")
+        self.assertEqual(plan_m2["fleet"]["highCapableBrainFamilies"], ["gemini"])
+        self.assertEqual(plan_m2["fleet"]["complexReadiness"], "single-brain")
+
+        # M3: assess, plan, and resolve agree on advisor when host/inherited is omitted
+        self.cli("config", "reset")
+        m3_caps = {
+            "providers": [
+                {"driverKind": "claudeAgent", "providerInstanceId": "claudeAgent", "models": ["claude-opus-5-5"]},
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6.3-astra"]},
+            ],
+        }
+        a_adv = planner.assess_fleet(self.reg, caps=m3_caps, local_models=[])["bestForEachNiche"]["advisor"]["assigned"]
+        p_adv = planner.plan_collaboration(self.reg, caps=m3_caps, local_models=[])["nicheMap"]["advisor"]
+        r_adv = registry.resolve(self.reg, m3_caps, ["advisor"], local_models=[])["dispatchTargets"]["advisor"]
+        self.assertEqual(a_adv, f"{p_adv['providerInstanceId']}/{p_adv['model']}")
+        self.assertEqual(p_adv["model"], r_adv["model"])
+        self.assertEqual(p_adv["providerInstanceId"], r_adv["providerInstanceId"])
+
+        # M4: calibrating ONLY tendencies must preserve baseline intelligence, grade, and maxComplexity
+        self.cli("config", "rate", "set", "grok-4.7", "--tendencies", "coding=92")
+        cfg_m4 = local_config.read_local_config()
+        gk_prof = planner.profile_model(self.reg, model="grok-4.7", provider="grok", local_config=cfg_m4)
+        self.assertEqual((gk_prof["grade"], gk_prof["maxComplexity"]), ("B", "medium"))
+        self.assertEqual(gk_prof["tendencies"]["coding"], 92.0)
+        self.assertIn("coding", gk_prof["inclination"])
+
+        # M5: runtime failure metrics cannot be escaped via channel-prefixed model IDs
+        self.cli("config", "reset")
+        for _ in range(2):
+            state.record_outcome("codex/gpt-6.3-astra", False, 300, "timeout")
+        metrics = state.read_machine_profile()["metrics"]
+        p_prefixed = planner.profile_model(self.reg, model="codex/gpt-6.3-astra", provider="codex", cli_id="codex", metrics=metrics)
+        self.assertEqual(p_prefixed["runtimeHealth"], "degraded")
+        self.assertEqual(p_prefixed["runtimePenalty"], -12)
+
+        # L1: forced weak override displays explicit forced warning instead of falsely claiming no qualified model exists
+        self.cli("config", "niche", "set", "advisor", "codex/gpt-6-luna", "--mode", "override", "--force")
+        l1_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-4-neon"]},
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6-luna"]},
+            ],
+        }
+        plan_l1 = planner.plan_collaboration(self.reg, caps=l1_caps, local_models=[])
+        adv_l1 = plan_l1["nicheMap"]["advisor"]
+        self.assertTrue(adv_l1["forcedBelowFloor"])
+        self.assertIn("--force", adv_l1["capabilityWarning"])
+        self.assertNotIn("当前设备未接入", adv_l1["capabilityWarning"])
+
+    def test_v420_round2_six_edge_guards(self):
+        # 1. H1: bare --cli without --force refuses below-floor candidate; JSON string "false" is rejected!
+        self.cli("config", "reset")
+        self.install_mock("grok", "import sys\n_ = sys.stdin.read()\nprint('ok')")
+        with patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+            bad_cli = run([*CLI, "run", "build", ".", "write doc", "--role", "writer", "--cli", "grok",
+                           "--write-path", "doc.md"], cwd=self.folder)
+            self.assertNotEqual(bad_cli.returncode, 0)
+            self.assertIn("复杂度门禁", bad_cli.stderr)
+        with self.assertRaises(ValueError):
+            transport_cli.run_job({
+                "mode": "advise", "folder": str(self.folder), "prompt": "arch",
+                "cli": "codex", "model": "gpt-6-luna", "allowBelowFloor": "false",
+            })
+
+        # 2. H3: <1B and :tag variants must match weakening guard (C/low), never flagship
+        for weak in ("gpt-6.3-astra-0.5b", "claude-opus-5-5-mini:latest", "gemini-4-neon-1.5b:latest"):
+            prof = planner.profile_model(self.reg, model=weak, provider="test", driver="test")
+            self.assertEqual((prof["grade"], prof["maxComplexity"]), ("C", "low"), weak)
+
+        # 3. H4: coordinator-native --force persists allowBelowFloor, and CLI marks unverified coordinator
+        self.cli("config", "reset")
+        forced_cn = self.cli("config", "niche", "set", "advisor", "coordinator-native", "--mode", "override", "--force")
+        self.assertTrue(forced_cn["binding"]["substitutes"][0]["allowBelowFloor"])
+        weak_coord_caps = {
+            "inheritedProviderInstanceId": "codex",
+            "inheritedModel": "gpt-6-luna",
+            "providers": [
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6-luna"]},
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-4-neon"]},
+            ],
+        }
+        plan_cn = planner.plan_collaboration(self.reg, caps=weak_coord_caps, local_models=[])
+        self.assertEqual(plan_cn["nicheMap"]["advisor"]["transport"], "coordinator-native")
+        self.assertTrue(plan_cn["nicheMap"]["advisor"]["forcedBelowFloor"])
+        cli_cn = list(registry.candidates(self.reg, "advisor", state.read_state()))
+        self.assertTrue(cli_cn[0]["coordinatorCapabilityUnverified"])
+
+        # 4. M1: when all fail gate, degraded Astra (82-12=70) still beats weaker Flash (68)
+        self.cli("config", "reset")
+        for _ in range(2):
+            state.record_outcome("codex/gpt-6.3-astra", False, 100, "timeout")
+        self.cli("config", "rate", "set", "codex/gpt-6.3-astra", "--intelligence", "82",
+                 "--grade", "B", "--max-complexity", "medium", "--tendencies", "reasoning=82,coding=82,writing=82")
+        m1_caps = {
+            "inheritedProviderInstanceId": "codex",
+            "inheritedModel": "gpt-6.3-astra",
+            "providers": [
+                {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6.3-astra"]},
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-3-flash"]},
+            ],
+        }
+        self.assertEqual(planner.plan_collaboration(self.reg, caps=m1_caps, local_models=[])["nicheMap"]["advisor"]["model"], "gpt-6.3-astra")
+
+        # 5. M2: reasoning-only qualified model (coding=75 < 80) must NOT label coding workflow as strong-core locked
+        self.cli("config", "reset")
+        state.update_state(lambda s: s["cooldowns"].clear())
+        self.cli("config", "rate", "set", "acme/arch-only", "--intelligence", "90",
+                 "--tendencies", "reasoning=95,coding=75,writing=90")
+        m2_caps = {
+            "inheritedProviderInstanceId": "acme",
+            "inheritedModel": "arch-only",
+            "providers": [{"driverKind": "acme", "providerInstanceId": "acme", "models": ["arch-only"]}],
+        }
+        plan_code = planner.plan_collaboration(self.reg, caps=m2_caps, local_models=[], task_type="coding")
+        self.assertNotIn("锁定强核", plan_code["strategy"]["recommendedWorkflow"][0]["phase"])
+
+        # 6. L1: forced local-worker on advisor emits belowCapabilityFloor/forcedBelowFloor/capabilityWarning in BOTH Plan & CLI
+        self.cli("config", "reset")
+        self.cli("config", "niche", "set", "advisor", "local-worker", "--mode", "override", "--force")
+        fake_local = [{"model": "qwen3:32b", "endpoint": "http://127.0.0.1:11434", "kind": "ollama",
+                       "paramsB": 32.0, "tier": "medium", "transport": "local", "costClass": "zero-token"}]
+        plan_lw = planner.plan_collaboration(self.reg, caps={"providers": []}, local_models=fake_local)
+        self.assertTrue(plan_lw["nicheMap"]["advisor"]["belowCapabilityFloor"])
+        self.assertTrue(plan_lw["nicheMap"]["advisor"]["forcedBelowFloor"])
+        self.assertIn("--force", plan_lw["nicheMap"]["advisor"]["capabilityWarning"])
+        cli_lw = list(registry.candidates(self.reg, "advisor", state.read_state()))
+        self.assertTrue(cli_lw[0]["belowCapabilityFloor"])
+        self.assertTrue(cli_lw[0]["forcedBelowFloor"])
+        self.assertIn("--force", cli_lw[0]["capabilityWarning"])
+
+
+class TestExternalBenchmarks(HostCliFixture):
+    def _mock_fetcher(self):
+        eci_csv = (
+            "Model,Display name,eci,date,Organization\n"
+            "Nova Ultra 2,Nova Ultra 2,175.0,2026-12-10,Acme\n"
+            "Gemini 4 Neon,Gemini 4 Neon,171.0,2026-11-18,Google\n"
+            "Claude Opus 5.5,Claude Opus 5.5,168.0,2026-09-22,Anthropic\n"
+            "Qwen4-Max,Qwen4-Max,160.0,2026-11-16,Alibaba\n"
+            "Grok 4.7,Grok 4.7,156.5,2026-09-21,xAI\n"
+            "Qwen3-32B,Qwen3-32B,137.0,2025-04-29,Alibaba\n"
+        )
+
+        def fake_fetch(url, timeout=20):
+            if "eci_scores.csv" in url:
+                return eci_csv
+            if "terminal-bench/contents/leaderboard/submissions" in url:
+                base = "https://raw.githubusercontent.com/harbor-framework/terminal-bench/main/leaderboard/submissions"
+                return json.dumps([
+                    {"name": "2026-12-12-4-1-0-codex-nova.json",
+                     "download_url": f"{base}/2026-12-12-4-1-0-codex-nova.json"},
+                    {"name": "2026-12-12-4-1-0-agy-neon.json",
+                     "download_url": f"{base}/2026-12-12-4-1-0-agy-neon.json"},
+                    {"name": "2026-12-12-4-1-0-bad-host.json",
+                     "download_url": "https://evil.example.com/2026-12-12-4-1-0-bad-host.json"},
+                    {"name": "2026-12-12-4-1-0-other-repo.json",
+                     "download_url": "https://raw.githubusercontent.com/evil-org/fake/main/leaderboard/submissions/2026-12-12-4-1-0-other-repo.json"},
+                    {"name": "2026-12-12-3-0-0-old-ver.json",
+                     "download_url": f"{base}/2026-12-12-3-0-0-old-ver.json"},
+                    {"name": "2026-12-12-4-1-0-weak-agent.json",
+                     "download_url": f"{base}/2026-12-12-4-1-0-weak-agent.json"},
+                ])
+            if url.endswith("2026-12-12-4-1-0-codex-nova.json"):
+                return json.dumps({
+                    "source_filter": {"agent": "codex", "model_name": "openai/nova-ultra-2"},
+                    "metadata": {"date": "2026-12-12"},
+                    "metrics": {"accuracy": 68.0},
+                })
+            if url.endswith("2026-12-12-4-1-0-agy-neon.json"):
+                return json.dumps({
+                    "source_filter": {"agent": "antigravity-cli", "model_name": "gemini/gemini-4-neon"},
+                    "metadata": {"date": "2026-12-11"},
+                    "metrics": {"accuracy": 64.0},
+                })
+            if url.endswith("2026-12-12-4-1-0-weak-agent.json"):
+                return json.dumps({
+                    "source_filter": {"agent": "cursor", "model_name": "openai/nova-ultra-2"},
+                    "metadata": {"date": "2026-12-11"},
+                    "metrics": {"accuracy": 35.0},
+                })
+            if "agent_capability" in url:
+                return json.dumps({"num_rows_total": 3, "rows": [
+                    {"row": {"model_name": "GPT-6.4 Forge (Max)", "index_score": 1440.0, "rank": 1, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Nova Ultra 2 (Max)", "index_score": 1400.0, "rank": 2, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Claude Opus 5.5 (Max)", "index_score": 1360.0, "rank": 3, "leaderboard_publish_date": "2026-12-14"}},
+                ]})
+            if "webdev" in url:
+                return json.dumps({"num_rows_total": 3, "rows": [
+                    {"row": {"model_name": "GPT-6.4 Forge (Max)", "rating": 1960.0, "rank": 1, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Nova Ultra 2 (Max)", "rating": 1820.0, "rank": 2, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Claude Opus 5.5 (Max)", "rating": 1815.0, "rank": 3, "leaderboard_publish_date": "2026-12-14"}},
+                ]})
+            if "hard_prompts" in url:
+                return json.dumps({"num_rows_total": 3, "rows": [
+                    {"row": {"model_name": "Nova Ultra 2 (High)", "rating": 1560.0, "rank": 1, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Gemini 4 Neon (High)", "rating": 1545.0, "rank": 2, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Claude Opus 5.5 (High)", "rating": 1530.0, "rank": 3, "leaderboard_publish_date": "2026-12-14"}},
+                ]})
+            if "creative_writing" in url:
+                return json.dumps({"num_rows_total": 3, "rows": [
+                    {"row": {"model_name": "Claude Opus 5.5 (High)", "rating": 1540.0, "rank": 1, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Gemini 4 Neon (High)", "rating": 1525.0, "rank": 2, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Nova Ultra 2 (High)", "rating": 1490.0, "rank": 3, "leaderboard_publish_date": "2026-12-14"}},
+                ]})
+            if "coding" in url:
+                return json.dumps({"num_rows_total": 3, "rows": [
+                    {"row": {"model_name": "Nova Ultra 2 (High)", "rating": 1565.0, "rank": 1, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Gemini 4 Neon (High)", "rating": 1555.0, "rank": 2, "leaderboard_publish_date": "2026-12-14"}},
+                    {"row": {"model_name": "Claude Opus 5.5 (High)", "rating": 1542.0, "rank": 3, "leaderboard_publish_date": "2026-12-14"}},
+                ]})
+            raise RuntimeError(f"Unexpected URL: {url}")
+
+        return fake_fetch
+
+    def test_slug_normalization_and_weak_variant_non_collision(self):
+        self.assertEqual(benchmarks.canonical_model_slug("GPT-6.3 Astra (Max)"), "gpt-6.3-astra")
+        self.assertEqual(benchmarks.canonical_model_slug("claude-opus-5-5"), "claude-opus-5.5")
+        self.assertEqual(benchmarks.canonical_model_slug("Claude Opus 5.5 (High)"), "claude-opus-5.5")
+        self.assertEqual(benchmarks.canonical_model_slug("kimi-code/k3.1-pro", channel="kimi"), "kimi-k3.1-pro")
+        self.assertEqual(benchmarks.canonical_model_slug("Kimi K3.1 Pro"), "kimi-k3.1-pro")
+        self.assertEqual(benchmarks.canonical_model_slug("Qwen4-Max"), "qwen-4-max")
+        self.assertEqual(benchmarks.canonical_model_slug("qwen3:32b"), "qwen-3-32b")
+
+        snap = benchmarks.refresh_benchmarks(write=True, fetcher=self._mock_fetcher())
+        self.assertIsNotNone(benchmarks.lookup_benchmark("qwen4-max", cache=snap)[1])
+        # Weak variants NEVER collide with flagship benchmark rows
+        for weak in ("nova-ultra-2-mini", "claude-opus-5-5-mini:latest", "gpt-6.4-forge-0.5b", "nova-ultra-2-distill-7b"):
+            self.assertIsNone(benchmarks.lookup_benchmark(weak, cache=snap)[1], weak)
+
+    def test_external_benchmark_precedence_partial_inclination_and_cli_show_clear(self):
+        snap = benchmarks.refresh_benchmarks(write=True, fetcher=self._mock_fetcher())
+        self.assertTrue(benchmarks.cache_path().exists())
+
+        # Coding-only new model (GPT-6.4 Forge) gets honest 'coding' inclination without inflating unmeasured writing
+        _, forge = benchmarks.lookup_benchmark("gpt-6.4-forge", cache=snap)
+        self.assertEqual(forge["grade"], "S")
+        self.assertEqual(forge["inclination"], ["coding"])
+        self.assertGreater(forge["tendencies"]["coding"], forge["tendencies"]["writing"])
+
+        # External benchmark automatically elevates previously unknown 'acme/nova-ultra-2' to S/high!
+        caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-4-neon"]},
+                {"driverKind": "acme", "providerInstanceId": "acme", "models": ["nova-ultra-2"]},
+            ],
+        }
+        rep = planner.assess_fleet(self.reg, caps=caps, local_models=[])
+        self.assertTrue(rep["benchmarkStatus"]["available"])
+        self.assertFalse(rep["benchmarkStatus"]["stale"])
+        self.assertIn("acme/nova-ultra-2", rep["tiers"]["complexReady"])
+        nova_row = next(r for r in rep["rankings"] if r["key"] == "acme/nova-ultra-2")
+        self.assertEqual(nova_row["ratingSource"], "benchmark:epoch-eci+lmarena")
+        self.assertEqual(rep["bestForEachNiche"]["advisor"]["assigned"], "acme/nova-ultra-2")
+
+        # Local manual rating STILL overrides external benchmark cache
+        self.cli("config", "rate", "set", "acme/nova-ultra-2", "--grade", "C", "--max-complexity", "low", "--reason", "本机禁用复杂任务")
+        rep_override = planner.assess_fleet(self.reg, caps=caps, local_models=[])
+        self.assertNotIn("acme/nova-ultra-2", rep_override["tiers"]["complexReady"])
+        self.assertEqual(rep_override["bestForEachNiche"]["advisor"]["assigned"], "antigravity/gemini-4-neon")
+
+        # CLI bench show & bench clear work cleanly offline
+        show_one = self.cli("bench", "show", "nova-ultra-2")
+        self.assertEqual(show_one["matchedSlug"], "nova-ultra-2")
+        self.assertIn("epochEci", show_one["record"]["raw"])
+        show_top = self.cli("bench", "show", "--top", "3")
+        self.assertEqual(len(show_top["topModels"]), 3)
+        clr = self.cli("bench", "clear")
+        self.assertTrue(clr["cleared"])
+        self.assertFalse(benchmarks.benchmark_cache_status()["available"])
+
+        # Stale cache detection (>7 days)
+        stale_status = benchmarks.benchmark_cache_status(snap, now=snap["fetchedAt"] + 9 * 86400)
+        self.assertTrue(stale_status["stale"])
+
+        # Partial source failure still succeeds when at least one authoritative source responds
+        def epoch_only(url, timeout=20):
+            if "eci_scores.csv" in url:
+                return self._mock_fetcher()(url, timeout=timeout)
+            raise RuntimeError("HF offline")
+
+        partial = benchmarks.refresh_benchmarks(write=False, fetcher=epoch_only)
+        self.assertIn("lmarena", partial["fetchErrors"])
+        self.assertIn("epoch-eci", partial["sources"])
+        self.assertIsNotNone(benchmarks.lookup_benchmark("nova-ultra-2", cache=partial)[1])
+
+    def test_v430_codex_review_twelve_hardening_guards(self):
+        # H1: :mini, :lite, -flash variants on flagship bases MUST land in C/low, never S/high
+        for bad in ("claude-opus-5-5:mini", "claude-opus-5-5:lite", "claude-opus-5-5-flash",
+                    "gpt-6.3-astra:mini", "gpt-6.3-astra-flash", "gemini-4-neon:lite"):
+            prof = planner.profile_model(self.reg, model=bad, provider="antigravity", benchmark_cache=None)
+            self.assertEqual((prof["grade"], prof["maxComplexity"]), ("C", "low"), bad)
+
+        # H2: all-weak fleet refuses implicit high-complexity CLI build without --force, and resolve reports capabilityGatePassed=False
+        self.cli("config", "reset")
+        self.cli("config", "rate", "set", "codex/*", "--grade", "C", "--max-complexity", "low")
+        self.install_mock("codex", "import sys\n_ = sys.stdin.read()\nprint('should-not-run')")
+        with patch.dict(os.environ, {"PATH": self.isolated_path()}):
+            blocked = run([*CLI, "run", "build", ".", "refactor", "--role", "builder-deep", "--write-path", "a.py"], cwd=self.folder)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("复杂度门禁", blocked.stderr)
+            forced = run([*CLI, "run", "build", ".", "refactor", "--role", "builder-deep", "--write-path", "a.py", "--force"], cwd=self.folder)
+            self.assertEqual(forced.returncode, 0, forced.stdout + forced.stderr)
+        res_weak = registry.resolve(
+            self.reg,
+            {"providers": [{"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6.3-astra"]}]},
+            ["builder-deep"],
+            local_models=[],
+        )
+        self.assertFalse(res_weak["capabilityGatePassed"])
+        self.assertEqual(res_weak["belowCapabilityFloorRoles"], ["builder-deep"])
+
+        # H3: legacy local_config.json with deprecated scores={"speed": 50} never bricks read_local_config
+        self.cli("config", "reset")
+        cfg_file = local_config.config_path()
+        cfg_file.write_text(json.dumps({
+            "schema": local_config.SCHEMA,
+            "interfaces": {},
+            "niches": {},
+            "modelRatings": {
+                "*/speed-only": {"scores": {"speed": 50}},
+                "*/grade-plus-speed": {"grade": "A", "scores": {"speed": 50}},
+            },
+            "preferences": {},
+        }), encoding="utf-8")
+        migrated = local_config.read_local_config()
+        self.assertNotIn("*/speed-only", migrated["modelRatings"])
+        self.assertEqual(migrated["modelRatings"]["*/grade-plus-speed"], {"grade": "A"})
+
+        # H4: clearing an empty benchmark cache returns cleared=False and uses separate lock file (never creates empty cache)
+        self.cli("bench", "clear")
+        clr_empty = self.cli("bench", "clear")
+        self.assertFalse(clr_empty["cleared"])
+        self.assertFalse(benchmarks.cache_path().exists())
+
+        # M1: NaN / Inf / bool values in external CSV/JSON are filtered out, never scored 100
+        bad_eci = "Model,Display name,eci,date,Organization\nBadNaN,BadNaN,NaN,2026-12-10,X\nBadInf,BadInf,inf,2026-12-10,X\nGood,Good,170.0,2026-12-10,X\n"
+        ep = benchmarks.fetch_epoch_eci(fetcher=lambda url, timeout=20: bad_eci)
+        self.assertEqual(list(ep["models"].keys()), ["good"])
+        bad_lm = json.dumps({"num_rows_total": 3, "rows": [
+            {"row": {"model_name": "BoolModel", "rating": True, "rank": 1, "leaderboard_publish_date": "2026-12-14"}},
+            {"row": {"model_name": "GoodModel", "rating": 1500.0, "rank": 2, "leaderboard_publish_date": "2026-12-14"}},
+        ]})
+        tr = benchmarks._fetch_lmarena_track(benchmarks.LMARENA_TRACKS[1], fetcher=lambda url, timeout=20: bad_lm)
+        self.assertEqual(list(tr["models"].keys()), ["goodmodel"])
+
+        # M2: structurally corrupted benchmark_cache.json degrades cleanly to bundled snapshot
+        benchmarks.cache_path().write_text(json.dumps({
+            "schema": benchmarks.SCHEMA, "fetchedAt": 1700000000, "ttlDays": "bad",
+            "models": {"broken": {}, "bad_tend": {"intelligence": 90, "tendencies": []}},
+        }), encoding="utf-8")
+        self.assertIsNone(benchmarks.read_benchmark_cache())
+        self.assertFalse(benchmarks.benchmark_cache_status()["available"])
+        self.cli("bench", "clear")
+
+        # M3: CLI candidates() order matches assess/plan when user re-ranks qualified models
+        self.cli("config", "reset")
+        self.cli("config", "rate", "set", "codex/gpt-6.3-astra", "--intelligence", "85", "--tendencies", "reasoning=80,coding=80,writing=80")
+        self.cli("config", "rate", "set", "codex/gpt-6.2-astra", "--intelligence", "100", "--tendencies", "reasoning=100,coding=100,writing=100")
+        cli_deep = list(registry.candidates(self.reg, "builder-deep", state.read_state(), discovered={"codex": "/fake/codex"}))
+        self.assertEqual(cli_deep[0]["model"], "gpt-6.2-astra")
+
+        # M4: unassessed unknown model consistently passes medium gate across config niche set, assess, and CLI
+        self.cli("config", "reset")
+        ok_med = self.cli("config", "niche", "set", "builder-fast", "codex/brand-new-unknown-model")
+        self.assertEqual(ok_med["binding"]["substitutes"][0]["model"], "brand-new-unknown-model")
+        bad_high = self.cli("config", "niche", "set", "advisor", "codex/brand-new-unknown-model", expect_ok=False)
+        self.assertNotEqual(bad_high.returncode, 0)
+
+        # M5: date-suffixed model IDs strip date BEFORE version-dash unification
+        self.assertEqual(benchmarks.canonical_model_slug("claude-opus-5-5-20260910"), "claude-opus-5.5")
+        self.assertEqual(benchmarks.canonical_model_slug("grok-4.7-0902"), "grok-4.7")
+        self.assertEqual(benchmarks.canonical_model_slug("gpt-6.3-astra-2026-09-10"), "gpt-6.3-astra")
+
+        # M6: stale cache (>7 days by raw seconds) exits automatic rating while remaining inspectable in bench show
+        stale_snap = benchmarks.refresh_benchmarks(write=True, fetcher=self._mock_fetcher())
+        stale_snap["fetchedAt"] = 1000
+        stale_snap["models"]["gpt-6.3-astra"] = {
+            "displayName": "Stale Astra", "intelligence": 23.0, "grade": "C", "maxComplexity": "low",
+            "tendencies": {"reasoning": 23.0, "coding": 23.0, "writing": 23.0}, "inclination": ["balanced"],
+            "sources": ["epoch-eci"], "latestDate": "2020-01-01", "raw": {"epochEci": 50.0},
+        }
+        benchmarks.cache_path().write_text(json.dumps(stale_snap), encoding="utf-8")
+        prof_stale = planner.profile_model(self.reg, model="gpt-6.3-astra", provider="codex")
+        self.assertEqual(prof_stale["ratingSource"], "bundled_snapshot")
+        self.assertEqual(prof_stale["grade"], "S")
+        shown_stale = self.cli("bench", "show", "gpt-6.3-astra")
+        self.assertTrue(shown_stale["benchmarkStatus"]["stale"])
+        self.assertEqual(shown_stale["record"]["intelligence"], 23.0)
+        self.cli("bench", "clear")
+
+        # M7: contradictory grade + intelligence/maxComplexity combinations are rejected
+        bad_contra = self.cli("config", "rate", "set", "acme/weird", "--grade", "C",
+                              "--intelligence", "99", "--max-complexity", "high", expect_ok=False)
+        self.assertNotEqual(bad_contra.returncode, 0)
+
+        # L2: bare --model (without --cli) with --force succeeds even when stronger qualified models exist
+        self.cli("config", "reset")
+        self.install_mock("codex", "import sys\n_ = sys.stdin.read()\nprint('bare-model-ok')")
+        with patch.dict(os.environ, {"PATH": self.isolated_path()}):
+            bad_bare = run([*CLI, "run", "advise", ".", "arch", "--model", "gpt-6-luna"], cwd=self.folder)
+            self.assertNotEqual(bad_bare.returncode, 0)
+            self.assertIn("复杂度门禁", bad_bare.stderr)
+            ok_bare = run([*CLI, "run", "advise", ".", "arch", "--model", "gpt-6-luna", "--force"], cwd=self.folder)
+            self.assertEqual(ok_bare.returncode, 0, ok_bare.stdout + ok_bare.stderr)
+            bare_res = json.loads(ok_bare.stdout)
+            self.assertEqual(bare_res["model"], "gpt-6-luna")
+            self.assertTrue(bare_res["forcedBelowFloor"])
+
+    def test_v430_round2_ten_edge_guards(self):
+        # 1. H2: string "false" in allowBelowFloor is rejected by validation AND never truthy in planner/registry
+        with self.assertRaises(ValueError):
+            local_config._validate_substitute({"provider": "codex", "cliId": "codex", "model": "gpt-6-luna", "allowBelowFloor": "false"})
+        bad_cfg = local_config.default_local_config()
+        bad_cfg["niches"]["advisor"] = {
+            "mode": "override",
+            "substitutes": [{"provider": "codex", "cliId": "codex", "model": "gpt-6-luna", "allowBelowFloor": "false"}],
+        }
+        caps_h2 = {"providers": [
+            {"driverKind": "antigravity", "providerInstanceId": "antigravity", "models": ["gemini-4-neon"]},
+            {"driverKind": "codex", "providerInstanceId": "codex", "models": ["gpt-6-luna"]},
+        ]}
+        self.assertEqual(planner.plan_collaboration(self.reg, caps=caps_h2, local_models=[], local_config=bad_cfg)["nicheMap"]["advisor"]["model"], "gemini-4-neon")
+        cli_h2 = list(registry.candidates(self.reg, "advisor", state.read_state(), local_config=bad_cfg, discovered={"codex": "/x", "antigravity": "/y"}))
+        self.assertNotEqual(cli_h2[0]["model"], "gpt-6-luna")
+
+        # 2. M2: corrupted cache entry with empty tendencies={} is dropped, never auto-filled to 99
+        self.assertIsNone(benchmarks._sanitize_cache({
+            "schema": benchmarks.SCHEMA, "fetchedAt": 1700000000, "ttlDays": 7,
+            "models": {"gpt-6-luna": {"intelligence": 99, "tendencies": {}}},
+        }))
+
+        # 3. H3: legacy {"grade": "C", "scores": {}} preserves grade "C" instead of dropping the whole downgrade
+        self.assertEqual(local_config._sanitize_legacy_rating_entry({"grade": "C", "scores": {}}), {"grade": "C"})
+
+        # 4. M1: NaN/Inf/bool rank in LMArena does not crash or turn True into rank 1
+        weird_rank = json.dumps({"num_rows_total": 2, "rows": [
+            {"row": {"model_name": "ModelA", "rating": 1500.0, "rank": True, "leaderboard_publish_date": "2026-12-14"}},
+            {"row": {"model_name": "ModelB", "rating": 1490.0, "rank": float("nan"), "leaderboard_publish_date": "2026-12-14"}},
+        ]}, allow_nan=True)
+        tr = benchmarks._fetch_lmarena_track(benchmarks.LMARENA_TRACKS[1], fetcher=lambda url, timeout=20: weird_rank)
+        self.assertIsNone(tr["models"]["modela"]["rank"])
+        self.assertIsNone(tr["models"]["modelb"]["rank"])
+
+        # 5. M3: (a) codex+claude CLI advisor picks heterogeneous Claude matching plan; (b) wildcard codex/* obeys fitScore
+        self.cli("config", "reset")
+        cli_cc = list(registry.candidates(self.reg, "advisor", state.read_state(), discovered={"codex": "/x", "claude": "/y"}))
+        self.assertEqual(cli_cc[0]["cliId"], "claude")
+        self.assertTrue(cli_cc[0]["heterogeneous"])
+        self.cli("config", "rate", "set", "codex/gpt-6.3-astra", "--intelligence", "85", "--tendencies", "reasoning=80,coding=80,writing=80")
+        self.cli("config", "rate", "set", "codex/gpt-6.2-astra", "--intelligence", "100", "--tendencies", "reasoning=100,coding=100,writing=100")
+        self.cli("config", "niche", "set", "builder-deep", "codex/*", "--mode", "override")
+        cli_wild = list(registry.candidates(self.reg, "builder-deep", state.read_state(), discovered={"codex": "/x"}))
+        self.assertEqual(cli_wild[0]["model"], "gpt-6.2-astra")
+
+        # 6. M7: contradictory B+20+medium and 20+high rejected
+        for bad in (
+            {"grade": "B", "intelligence": 20, "maxComplexity": "medium"},
+            {"intelligence": 20, "maxComplexity": "high"},
+            {"intelligence": 20, "maxComplexity": "medium"},
+        ):
+            with self.assertRaises(ValueError):
+                local_config._validate_rating_entry(bad)
+
+        # 7. L2-1 & L2-2: bare --model enforces ACP advisor registration AND honors local niche bindings
+        self.cli("config", "reset")
+        self.cli("config", "rate", "set", "qwen4-max", "--intelligence", "99", "--tendencies", "reasoning=99,coding=99,writing=99")
+        catalog = {row["id"]: row for row in self.reg["cliCatalog"]}
+        with self.assertRaises(registry.PolicyError):
+            list(transport_cli.local_targets(
+                {"model": "qwen4-max"}, self.reg, "advisor", state.read_state(), catalog, discovered={"qwen": "/fake/qwen"}
+            ))
+        self.cli("config", "niche", "set", "builder-fast", "codex/brand-new-unknown-model", "--mode", "override")
+        bound = list(transport_cli.local_targets(
+            {"model": "brand-new-unknown-model"}, self.reg, "builder-fast", state.read_state(), catalog, discovered={"codex": "/fake/codex"}
+        ))
+        self.assertEqual(len(bound), 1)
+        self.assertEqual(bound[0]["model"], "brand-new-unknown-model")
+
+        # 8. M5 & M6: combined date+preview suffix & fractional ttlDays=0.5 expiration
+        self.assertEqual(benchmarks.canonical_model_slug("grok-4.7-0902-preview"), "grok-4.7")
+        frac = {
+            "schema": benchmarks.SCHEMA, "fetchedAt": 1000, "ttlDays": 0.5, "sources": {},
+            "models": {"grok-4.7": {"displayName": "Grok 4.7", "intelligence": 50.0, "grade": "C",
+                                    "maxComplexity": "low", "tendencies": {"reasoning": 50.0, "coding": 50.0, "writing": 50.0},
+                                    "inclination": ["balanced"], "sources": ["epoch-eci"]}},
+        }
+        self.assertTrue(benchmarks.benchmark_cache_status(frac, now=1000 + 2 * 86400)["stale"])
+        self.assertEqual(benchmarks.lookup_benchmark("grok-4.7", cache=frac, now=1000 + 2 * 86400), (None, None))
+
+    def test_terminal_bench_agent_model_pair_fusion_and_isolation(self):
+        snap = benchmarks.refresh_benchmarks(write=True, fetcher=self._mock_fetcher())
+        self.assertIn("terminal-bench", snap["sources"])
+        self.assertEqual(snap["agentPairCount"], 3)
+        # Non-GitHub-raw download_url was strictly skipped (SSRF guard)
+        self.assertNotIn("evil", json.dumps(snap))
+
+        # Same model on different CLI harnesses receives distinct agent-specific coding scores!
+        _, codex_rec = benchmarks.lookup_benchmark("nova-ultra-2", cache=snap, channel="codex")
+        _, cursor_rec = benchmarks.lookup_benchmark("nova-ultra-2", cache=snap, channel="cursor")
+        self.assertTrue(codex_rec["agentMatched"])
+        self.assertTrue(cursor_rec["agentMatched"])
+        self.assertEqual(codex_rec["agentChannel"], "codex")
+        self.assertEqual(cursor_rec["agentChannel"], "cursor")
+        self.assertGreater(codex_rec["tendencies"]["coding"], cursor_rec["tendencies"]["coding"] + 15.0)
+
+        # CLI `bench show codex/nova-ultra-2` resolves channel/model pair and lists all agentPairs
+        shown = self.cli("bench", "show", "codex/nova-ultra-2")
+        self.assertEqual(shown["matchedSlug"], "nova-ultra-2")
+        self.assertTrue(shown["record"]["agentMatched"])
+        self.assertIn("codex/nova-ultra-2", shown["agentPairs"])
+        self.assertIn("cursor/nova-ultra-2", shown["agentPairs"])
+
+        # Profile uses channel-specific agentMatched score in planner
+        prof_codex = planner.profile_model(self.reg, model="nova-ultra-2", provider="codex", driver="codex", cli_id="codex")
+        prof_cursor = planner.profile_model(self.reg, model="nova-ultra-2", provider="cursor", driver="cursor", cli_id="cursor")
+        self.assertTrue(prof_codex["agentMatched"])
+        self.assertIn("[codex]", prof_codex["ratingSource"])
+        self.assertGreater(prof_codex["tendencies"]["coding"], prof_cursor["tendencies"]["coding"] + 15.0)
+
+        # Corrupted agentModels entries (NaN / bad range / mismatched key vs record identity) are dropped
+        bad_snap = dict(snap, agentModels={
+            "codex/nova-ultra-2": {"agent": "codex", "modelSlug": "nova-ultra-2", "coding": float("nan"), "tbenchAccuracy": 68.0},
+            "cursor/nova-ultra-2": {"agent": "cursor", "modelSlug": "nova-ultra-2", "coding": 150.0, "tbenchAccuracy": 50.0},
+            "codex/kimi-k3": {"agent": "claude", "modelSlug": "kimi-k3", "coding": 90.0, "tbenchAccuracy": 60.0},
+            "antigravity/gemini-4-neon": snap["agentModels"]["antigravity/gemini-4-neon"],
+        })
+        san = benchmarks._sanitize_cache(bad_snap)
+        self.assertEqual(list(san["agentModels"].keys()), ["antigravity/gemini-4-neon"])
+        self.cli("bench", "clear")
+
+    def test_v430_final_review_isolation_and_gates(self):
+        # 1. H1: Terminal-Bench-only claude/kimi-k3 NEVER contaminates pure-model table or other channels
+        tb_only = {
+            "source": "terminal-bench", "publishDate": "2026-12-12", "anchor": 68.0, "count": 1, "pairCount": 1,
+            "pairs": {
+                "claude/kimi-k3": {
+                    "agent": "claude", "rawAgent": "claude-code", "modelSlug": "kimi-k3",
+                    "rawModel": "moonshotai/kimi-k3", "raw": 68.0, "norm": 98.0, "date": "2026-12-12",
+                },
+            },
+        }
+        snap_tb = benchmarks.compile_benchmark_snapshot(epoch_data=None, lmarena_data=None, tbench_data=tb_only)
+        self.assertEqual(snap_tb["models"], {})
+        self.assertIn("claude/kimi-k3", snap_tb["agentModels"])
+        # Querying kimi/kimi-k3 or codex/kimi-k3 gets NO benchmark hit and stays B/medium (blocked from advisor)
+        self.assertEqual(benchmarks.lookup_benchmark("kimi-k3", cache=snap_tb, channel="kimi"), (None, None))
+        self.assertEqual(benchmarks.lookup_benchmark("kimi-k3", cache=snap_tb, channel="codex"), (None, None))
+        prof_kimi = planner.profile_model(
+            self.reg, model="kimi-k3", provider="kimi-code", driver="acpRegistry", cli_id="kimi", benchmark_cache=snap_tb
+        )
+        self.assertLess(prof_kimi["intelligence"], 85)
+        self.assertFalse(planner.passes_niche_gate(self.reg, "advisor", prof_kimi)[0])
+        # Even claude/kimi-k3 keeps pure-model intelligence/grade/maxComplexity (B/medium), ONLY coding gets overlay
+        prof_claude_k3 = planner.profile_model(
+            self.reg, model="kimi-k3", provider="claude", driver="claude", cli_id="claude", benchmark_cache=snap_tb
+        )
+        self.assertTrue(prof_claude_k3["agentMatched"])
+        self.assertEqual(prof_claude_k3["grade"], "B")
+        self.assertEqual(prof_claude_k3["maxComplexity"], "medium")
+        self.assertFalse(planner.passes_niche_gate(self.reg, "advisor", prof_claude_k3)[0])
+        self.assertGreater(prof_claude_k3["tendencies"]["coding"], prof_kimi["tendencies"]["coding"])
+
+        # Cross-check with Epoch ECI=86 present: claude/kimi-k3 MUST NOT alter kimi/kimi-k3 coding or writing
+        ep_k3 = {
+            "source": "epoch-eci", "publishDate": "2026-12-10", "anchor": 160.0, "count": 1,
+            "models": {"kimi-k3": {"rawName": "Kimi K3", "raw": 148.5, "norm": 86.0, "date": "2026-12-10", "org": "Moonshot"}},
+        }
+        snap_mixed = benchmarks.compile_benchmark_snapshot(epoch_data=ep_k3, lmarena_data=None, tbench_data=tb_only)
+        _, rec_other = benchmarks.lookup_benchmark("kimi-k3", cache=snap_mixed, channel="kimi")
+        self.assertEqual(rec_other["tendencies"]["coding"], 86.0)
+        self.assertEqual(rec_other["tendencies"]["writing"], 86.0)
+        self.assertFalse(rec_other.get("agentMatched", False))
+
+        # 2. M2 & M3: No 4.1.0 files -> error (never fallback to 3.0.0); malformed single record isolated
+        def no_410_fetcher(url, timeout=20):
+            return json.dumps([{
+                "name": "2026-12-12-3-0-0-codex.json",
+                "download_url": "https://raw.githubusercontent.com/harbor-framework/terminal-bench/main/leaderboard/submissions/2026-12-12-3-0-0-codex.json",
+            }])
+        with self.assertRaises(ValueError):
+            benchmarks.fetch_terminal_bench(fetcher=no_410_fetcher)
+
+        def bad_record_fetcher(url, timeout=20):
+            base = "https://raw.githubusercontent.com/harbor-framework/terminal-bench/main/leaderboard/submissions"
+            if "contents/leaderboard/submissions" in url:
+                return json.dumps([
+                    {"name": "2026-12-12-4-1-0-bad.json", "download_url": f"{base}/2026-12-12-4-1-0-bad.json"},
+                    {"name": "2026-12-12-4-1-0-good.json", "download_url": f"{base}/2026-12-12-4-1-0-good.json"},
+                ])
+            if url.endswith("bad.json"):
+                return json.dumps({"source_filter": ["abc"], "metrics": {"accuracy": 90.0}})
+            return json.dumps({
+                "source_filter": {"agent": "opencode", "model_name": "moonshotai/kimi-k3"},
+                "metadata": {"date": "2026-12-12"},
+                "metrics": {"accuracy": 55.0},
+            })
+        tb_res = benchmarks.fetch_terminal_bench(fetcher=bad_record_fetcher)
+        self.assertEqual(tb_res["pairCount"], 1)
+        self.assertIn("opencode/kimi-k3", tb_res["pairs"])
+        # Bonus CLI gap: custom channel `opencode/kimi-k3` resolves via lookup_benchmark
+        snap_oc = benchmarks.compile_benchmark_snapshot(epoch_data=ep_k3, lmarena_data=None, tbench_data=tb_res)
+        slug_oc, rec_oc = benchmarks.lookup_benchmark("opencode/kimi-k3", cache=snap_oc)
+        self.assertEqual(slug_oc, "kimi-k3")
+        self.assertTrue(rec_oc["agentMatched"])
+        self.assertEqual(rec_oc["agentChannel"], "opencode")
+
+        # 3. M4: Only codex discovered + `advisor -> codex/* override` -> CLI marks sameBrainFallback=True, heterogeneous=False
+        self.cli("config", "niche", "set", "advisor", "codex/*", "--mode", "override")
+        cands_codex_only = list(registry.candidates(
+            self.reg, "advisor", state.read_state(), discovered={"codex": "/fake/codex"}
+        ))
+        self.assertTrue(cands_codex_only)
+        self.assertTrue(cands_codex_only[0].get("sameBrainFallback"))
+        self.assertFalse(cands_codex_only[0].get("heterogeneous"))
+        self.assertIn("disclosure", cands_codex_only[0])
+        self.cli("config", "reset")
+
+        # 4. M5: Unregistered ACP advisor rejected across ALL paths for BOTH kind=='acp' (qwen) and readonly-ACP (kimi)
+        catalog = {row["id"]: row for row in self.reg["cliCatalog"]}
+        self.cli("config", "rate", "set", "qwen/qwen4-max", "--intelligence", "99", "--grade", "S", "--max-complexity", "high")
+        self.cli("config", "niche", "set", "advisor", "qwen/qwen4-max", "--mode", "override")
+        with self.assertRaises(registry.PolicyError):
+            list(transport_cli.local_targets(
+                {}, self.reg, "advisor", state.read_state(), catalog, discovered={"qwen": "/fake/qwen"}
+            ))
+        self.cli("config", "rate", "set", "kimi/k3.1-pro", "--intelligence", "99", "--grade", "S", "--max-complexity", "high")
+        self.cli("config", "niche", "set", "advisor", "kimi/k3.1-pro", "--mode", "override")
+        for job_args in (
+            {"cli": "kimi", "model": "k3.1-pro"},
+            {"model": "k3.1-pro"},
+            {},
+        ):
+            with self.assertRaises(registry.PolicyError):
+                list(transport_cli.local_targets(
+                    job_args, self.reg, "advisor", state.read_state(), catalog, discovered={"kimi": "/fake/kimi"}
+                ))
+        self.cli("config", "reset")
+
+        # 5. Signoff hardening: old schema v1 & tbench-contaminated models rejected; traversal/malformed URLs/list model_name isolated
+        polluted_v1 = {
+            "schema": "aox-benchmarks/1", "fetchedAt": int(time.time()), "ttlDays": 7, "sources": {},
+            "models": {"kimi-k3": {"displayName": "Kimi K3", "intelligence": 98.0, "grade": "S",
+                                   "maxComplexity": "high", "tendencies": {"reasoning": 98.0, "coding": 98.0, "writing": 98.0},
+                                   "sources": ["terminal-bench"], "raw": {"tbenchAcc": 68.0}}},
+        }
+        self.assertIsNone(benchmarks._sanitize_cache(polluted_v1))
+        polluted_v2 = dict(polluted_v1, schema=benchmarks.SCHEMA)
+        self.assertIsNone(benchmarks._sanitize_cache(polluted_v2))
+        self.assertFalse(benchmarks._is_valid_tbench_url(
+            "https://raw.githubusercontent.com/harbor-framework/terminal-bench/main/leaderboard/submissions/../../evil-4-1-0-.json"
+        ))
+        self.assertFalse(benchmarks._is_valid_tbench_url("https://[malformed-ipv6/4-1-0-.json"))
+        # Redirect handler blocks intermediate hop to untrusted host
+        handler = benchmarks._ValidatingRedirectHandler(benchmarks._is_valid_tbench_url)
+        fake_req = urllib.request.Request(
+            "https://raw.githubusercontent.com/harbor-framework/terminal-bench/main/leaderboard/submissions/a-4-1-0-b.json"
+        )
+        with self.assertRaises(ValueError):
+            handler.redirect_request(fake_req, None, 302, "Found", {}, "https://evil.example.com/bounce")
+
+        def malformed_listing_fetcher(url, timeout=20):
+            base = "https://raw.githubusercontent.com/harbor-framework/terminal-bench/main/leaderboard/submissions"
+            if "contents/leaderboard/submissions" in url:
+                return json.dumps([
+                    {"name": "2026-12-12-4-1-0-badurl.json", "download_url": "https://[bad-ipv6/2026-12-12-4-1-0-badurl.json"},
+                    {"name": "2026-12-12-4-1-0-listmodel.json", "download_url": f"{base}/2026-12-12-4-1-0-listmodel.json"},
+                    {"name": "2026-12-12-4-1-0-good.json", "download_url": f"{base}/2026-12-12-4-1-0-good.json"},
+                ])
+            if url.endswith("listmodel.json"):
+                return json.dumps({
+                    "source_filter": {"agent": "codex", "model_name": ["openai/kimi-k3"]},
+                    "metrics": {"accuracy": 99.0},
+                })
+            return json.dumps({
+                "source_filter": {"agent": "codex", "model_name": "openai/kimi-k3"},
+                "metadata": {"date": "2026-12-12"},
+                "metrics": {"accuracy": 40.0},
+            })
+        res_clean = benchmarks.fetch_terminal_bench(fetcher=malformed_listing_fetcher)
+        self.assertEqual(res_clean["pairs"]["codex/kimi-k3"]["raw"], 40.0)
+
+
+
+
+
+
