@@ -1,8 +1,11 @@
 {
   "schema": "aox-registry/4",
-  "version": "4.3.0",
-  "capabilityBaselineDate": "2026-12-15",
+  "version": "4.4.0",
+  "capabilityBaselineDate": "2026-12-16",
   "benchmarkBaselineSources": ["epoch-eci", "lmarena", "terminal-bench"],
+  "benchmarkAliases": {
+    "deepseek-flash": "deepseek-v4.1-flash"
+  },
   "channelAliases": {
     "agy": "antigravity",
     "claudeagent": "claude",
@@ -34,7 +37,7 @@
   },
   "modelProfiles": [
     {
-      "match": "(?:distill|[-_:](?:mini|nano|micro|tiny|lite|small)(?:$|[-_:@])|[-_:](?:0\\.\\d+|[1-9](?:\\.\\d+)?|1[0-4](?:\\.\\d+)?)b(?:$|[-_:@]))",
+      "match": "(?:distill|[-_:@](?:mini|nano|micro|tiny|lite|small)(?:$|[-_:@])|[-_:@](?:0\\.\\d+|[1-9](?:\\.\\d+)?|1[0-4](?:\\.\\d+)?)b(?:$|[-_:@]))",
       "brainFamily": "auto-infer",
       "tier": "fast",
       "grade": "C",
@@ -48,7 +51,7 @@
       "strengths": ["fast", "reading"]
     },
     {
-      "match": "^(?!.*deepseek[-_.]?v4).*[-_:]flash(?:$|[-_:@])",
+      "match": "^(?!^(?:[^/]+/)?deepseek[-_.]?(?:v4(?:\\.\\d+)?[-_.]?)?flash(?:$|[-_](?:\\d{4}|preview|latest|free)$)).*[-_:@]flash(?:$|[-_:@])",
       "brainFamily": "auto-infer",
       "tier": "fast",
       "grade": "C",
@@ -342,7 +345,7 @@
       "strengths": ["search", "cn", "coding", "fast", "reading"]
     },
     {
-      "match": "deepseek-v4\\.1-flash",
+      "match": "^(?:[^/]+/)?deepseek[-_.]?(?:v4\\.1[-_.]?)?flash(?:$|[-_](?:\\d{4}|preview|latest|free))",
       "brainFamily": "deepseek",
       "tier": "balanced",
       "grade": "B",
@@ -450,6 +453,11 @@
       "advisor": 1,
       "localBatch": 2
     },
+    "perProviderMaxParallel": {
+      "default": 6,
+      "limited": 2
+    },
+    "allowSameVendorParallel": true,
     "retryCooldownSeconds": {
       "transient": 300,
       "quota": 14400
@@ -1213,6 +1221,12 @@
       "find": [
         "opencode"
       ],
+      "paths": [
+        "~/.opencode/bin/opencode",
+        "~/.opencode/bin/opencode.exe",
+        "~/.local/bin/opencode",
+        "~/.local/bin/opencode.exe"
+      ],
       "args": [
         "acp"
       ]
@@ -1236,6 +1250,11 @@
       "kind": "acp",
       "find": [
         "dsh"
+      ],
+      "paths": [
+        "~/.local/bin/dsh",
+        "~/.local/bin/dsh.cmd",
+        "~/.local/bin/dsh.exe"
       ],
       "args": [
         "--profile",

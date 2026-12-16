@@ -151,6 +151,18 @@ def parser():
     rclr = rate.add_parser("clear")
     rclr.add_argument("target")
 
+    agent = cfg.add_parser("agent").add_subparsers(dest="action", required=True)
+    aadd = agent.add_parser("add")
+    aadd.add_argument("cli_id", help="Installed CLI/ACP harness ID, e.g. opencode or dsh")
+    aadd.add_argument("models", nargs="+", help="Concrete model IDs hosted by this agent, e.g. deepseek/deepseek-v4-pro")
+    aadd.add_argument("--note", default="")
+    arm = agent.add_parser("remove")
+    arm.add_argument("cli_id")
+    arm.add_argument("model")
+    aclr = agent.add_parser("clear")
+    aclr.add_argument("cli_id")
+    agent.add_parser("list")
+
     bench = sub.add_parser("bench").add_subparsers(dest="action", required=True)
     bref = bench.add_parser("refresh")
     bref.add_argument("--source", choices=("all", "epoch", "lmarena", "tbench"), default="all")
@@ -317,6 +329,19 @@ def _handle_config(args, reg):
         removed, cfg = local_config.clear_model_rating(args.target, registry=reg)
         return {"configPath": str(local_config.config_path()), "removed": removed, "localConfig": cfg}
 
+    if section == "agent":
+        if args.action == "add":
+            cid, entries, cfg = local_config.add_agent_models(args.cli_id, args.models, note=args.note, registry=reg)
+            return {"configPath": str(local_config.config_path()), "cliId": cid, "models": entries, "localConfig": cfg}
+        if args.action == "remove":
+            cid, removed, cfg = local_config.remove_agent_model(args.cli_id, args.model, registry=reg)
+            return {"configPath": str(local_config.config_path()), "cliId": cid, "removed": removed, "localConfig": cfg}
+        if args.action == "clear":
+            cid, existed, cfg = local_config.clear_agent_models(args.cli_id, registry=reg)
+            return {"configPath": str(local_config.config_path()), "cliId": cid, "cleared": existed, "localConfig": cfg}
+        cfg = local_config.read_local_config()
+        return {"configPath": str(local_config.config_path()), "agents": local_config.registered_agent_models(cfg)}
+
     if section == "suggest":
         caps_raw = read_input(args.caps) if args.caps else None
         fleet = planner.collect_fleet(reg, caps=caps_raw, host=args.host)
@@ -400,7 +425,10 @@ def main(argv=None):
                 cache = benchmarks.read_benchmark_cache()
                 status = benchmarks.benchmark_cache_status(cache)
                 if args.model:
-                    slug, rec = benchmarks.lookup_benchmark(args.model, cache=cache, allow_stale=True)
+                    reg_aliases = load_registry().get("benchmarkAliases") or {}
+                    slug, rec = benchmarks.lookup_benchmark(
+                        args.model, cache=cache, allow_stale=True, aliases=reg_aliases
+                    )
                     agent_pairs = {
                         k: v for k, v in ((cache or {}).get("agentModels") or {}).items()
                         if slug and v.get("modelSlug") == slug

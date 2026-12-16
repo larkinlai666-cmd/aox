@@ -1,4 +1,5 @@
 """Dynamic fleet profiling, external benchmark capability assessment, complexity gates, and collaboration planning."""
+import os
 import re
 
 from .benchmarks import (
@@ -49,6 +50,8 @@ PROVIDER_DEFAULT_STRENGTHS = {
     "deepseek": ["reasoning", "coding", "cn"],
     "qwen": ["coding", "cn", "fast"],
     "gemini": ["reasoning", "planning", "fast"],
+    "opencode": ["coding", "reasoning"],
+    "dsh": ["coding", "reasoning", "cn"],
 }
 
 PROVIDER_DEFAULT_BRAIN = {
@@ -75,6 +78,20 @@ GRADE_DEFAULT_MAX_COMPLEXITY = {"S": "high", "A": "high", "B": "medium", "C": "l
 
 def _clamp_score(value):
     return max(0.0, min(100.0, round(float(value), 1)))
+
+
+def detect_host_from_env(env=None):
+    """Auto-detect mature desktop/CLI host coordinator from standard runtime env vars."""
+    src = os.environ if env is None else env
+    if src.get("ANTIGRAVITY_AGENT") or src.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "antigravity"
+    if src.get("CODEX_THREAD_ID") or src.get("CODEX_CI") or src.get("CODEX_SANDBOX"):
+        return "codex"
+    if src.get("CLAUDECODE") or src.get("CLAUDE_CODE_ENTRYPOINT"):
+        return "claude"
+    if src.get("OPENCODE") or src.get("OPENCODE_SESSION_ID") or src.get("OPENCODE_CLIENT"):
+        return "opencode"
+    return None
 
 
 def infer_task_type(task="", task_type=None):
@@ -336,7 +353,12 @@ def profile_model(
         }
     else:
         low = str(model or "").casefold()
-        canon_ch = canonical_channel(provider if driver == "acpRegistry" else (driver or provider or cli_id), registry)
+        raw_ch = (
+            (cli_id if cli_id and cli_id not in ("acp", "acpRegistry") else provider)
+            if driver in ("acpRegistry", "acp")
+            else (driver or provider or cli_id)
+        )
+        canon_ch = canonical_channel(raw_ch, registry)
         matched_rule = None
         for rule in registry.get("modelProfiles", []):
             if re.search(rule["match"], low, re.I):
@@ -344,7 +366,18 @@ def profile_model(
                 break
 
         is_auto = bool(matched_rule and matched_rule["brainFamily"] == "auto")
-        bm_slug, bm_rec = (None, None) if is_auto else lookup_benchmark(model, cache=bcache, channel=canon_ch)
+        is_weak_rule = bool(
+            matched_rule
+            and matched_rule.get("brainFamily") == "auto-infer"
+            and matched_rule.get("grade") == "C"
+            and matched_rule.get("maxComplexity") == "low"
+        )
+        bm_aliases = registry.get("benchmarkAliases") or {}
+        bm_slug, bm_rec = (
+            (None, None)
+            if (is_auto or is_weak_rule)
+            else lookup_benchmark(model, cache=bcache, channel=canon_ch, aliases=bm_aliases)
+        )
         agent_only_overlay = bm_rec if (bm_rec is not None and bm_rec.get("agentOnly")) else None
 
         if bm_rec is not None and not agent_only_overlay:
@@ -367,6 +400,8 @@ def profile_model(
             for trait in inclination:
                 if trait != "balanced" and trait not in strengths:
                     strengths.append(trait)
+            if family in {"deepseek", "kimi", "qwen"} and "cn" not in strengths:
+                strengths.append("cn")
             src_label = "benchmark:" + "+".join(bm_rec.get("sources") or ["external"])
             if bm_rec.get("agentMatched") and bm_rec.get("agentChannel"):
                 src_label += f"[{bm_rec['agentChannel']}]"
@@ -413,7 +448,10 @@ def profile_model(
                 "quality": round(intelligence),
                 "tendencies": tendencies,
                 "inclination": inclination,
-                "strengths": list(matched_rule.get("strengths", [])),
+                "strengths": list(dict.fromkeys([
+                    *matched_rule.get("strengths", []),
+                    *(["cn"] if family in {"deepseek", "kimi", "qwen"} else []),
+                ])),
                 "placeholder": is_auto,
                 "unassessed": False,
                 "ratingSource": "bundled_snapshot",
@@ -620,7 +658,7 @@ def _infer_cli_for_provider(registry, driver, instance):
             aliases[row.get("driverKind", row["kind"])] = row["id"]
             aliases[canonical_channel(row.get("driverKind", row["kind"]), registry)] = row["id"]
             aliases[canonical_channel(row["id"], registry)] = row["id"]
-    if driver == "acpRegistry":
+    if driver in ("acpRegistry", "acp"):
         return aliases.get(canonical_channel(instance, registry), instance)
     return aliases.get(driver, aliases.get(canonical_channel(driver, registry), driver))
 
@@ -714,6 +752,7 @@ def collect_fleet(
     seen_keys = set()
     all_units = []
     snapshot = None
+    discovered_cli_keys = set()
 
     if caps is not None:
         snapshot = _caps_object(caps)
@@ -820,6 +859,7 @@ def collect_fleet(
                 })
     else:
         clis = discover_clis(registry) if discovered_clis is None else discovered_clis
+        discovered_cli_keys = set(clis.keys())
         catalog = {row["id"]: row for row in registry["cliCatalog"]}
         known_by_cli = {}
         for role_spec in registry["roles"].values():
@@ -827,6 +867,14 @@ def collect_fleet(
                 known_by_cli.setdefault(cand["cliId"], [])
                 if not any(m["model"] == cand["model"] for m in known_by_cli[cand["cliId"]]):
                     known_by_cli[cand["cliId"]].append(cand)
+        for agent_cli, entries in (local_cfg.get("agents") or {}).items():
+            if agent_cli not in catalog:
+                continue
+            known_by_cli.setdefault(agent_cli, [])
+            for item in entries:
+                m = item.get("model")
+                if m and not any(x["model"].casefold() == m.casefold() for x in known_by_cli[agent_cli]):
+                    known_by_cli[agent_cli].append({"provider": agent_cli, "cliId": agent_cli, "model": m, "options": {}})
 
         for cli_id, exec_path in clis.items():
             row = catalog.get(cli_id, {"id": cli_id, "kind": cli_id})
@@ -974,7 +1022,8 @@ def collect_fleet(
             "quotaStatus": q_status,
         })
 
-    coordinator = _parse_host_spec(host, registry, all_units)
+    eff_host = None if (isinstance(host, str) and host.strip().casefold() == "auto") else host
+    coordinator = _parse_host_spec(eff_host, registry, all_units)
     if coordinator is None and snapshot is not None:
         inh_inst = snapshot.get("inheritedProviderInstanceId")
         inh_model = snapshot.get("inheritedModel")
@@ -996,6 +1045,17 @@ def collect_fleet(
                 "brainFamily": brain,
                 "source": "t3_inherited",
             }
+    if coordinator is None and snapshot is None:
+        env_host = detect_host_from_env()
+        if env_host:
+            env_canon = canonical_channel(env_host, registry)
+            present_channels = {canonical_channel(c, registry) for c in discovered_cli_keys} | {
+                canonical_channel(u.get("cliId") or u.get("providerInstanceId"), registry) for u in all_units
+            }
+            if not present_channels or env_canon in present_channels:
+                coordinator = _parse_host_spec(env_host, registry, all_units)
+                if coordinator is not None:
+                    coordinator["source"] = "env_host"
 
     return {
         "mode": "t3" if caps is not None else "cli",
@@ -1902,6 +1962,7 @@ def _build_strategy(registry, fleet, summary, canonical_niche_map, task_type):
             "nicheSource": t.get("nicheSource"),
             "heterogeneous": t.get("heterogeneous"),
             "belowCapabilityFloor": bool(t.get("belowCapabilityFloor")),
+            "supportsFanOut": role not in {"advisor", "coordinator"},
             "optional": optional,
             "purpose": purpose,
         }
@@ -2014,6 +2075,22 @@ def _build_strategy(registry, fleet, summary, canonical_niche_map, task_type):
             else:
                 quota_warnings.append(f"{agent['key']} 已标记 limited（额度紧张），已优先留给高价值位并自动切轻档参数")
 
+    max_p = registry["policies"]["maxParallel"]
+    per_p = registry["policies"].get("perProviderMaxParallel") or {"default": 6, "limited": 2}
+    allow_same_vendor = bool(registry["policies"].get("allowSameVendorParallel", True))
+    concurrency_policy = {
+        "allowSameVendorParallel": allow_same_vendor,
+        "maxReadonly": max_p["readonly"],
+        "maxWrite": max_p["write"],
+        "maxAdvisor": max_p["advisor"],
+        "maxPerProviderDefault": per_p.get("default", 6),
+        "maxPerProviderLimited": per_p.get("limited", 2),
+        "principle": (
+            "模型选型与并发路数正交：并发数由物理独立子任务切片数决定（可按需突破 4 路），"
+            "显式允许同厂牌同模型多实例并发；仅对 limited 接口自动收窄每通道并发。"
+        ),
+    }
+
     return {
         "name": name,
         "archetype": archetype,
@@ -2021,6 +2098,7 @@ def _build_strategy(registry, fleet, summary, canonical_niche_map, task_type):
         "hybridLocal": hybrid_local,
         "taskType": task_type,
         "rationale": rationale,
+        "concurrencyPolicy": concurrency_policy,
         "recommendedWorkflow": workflow,
         "avoidPatterns": avoid,
         "quotaWarnings": sorted(set(quota_warnings)),

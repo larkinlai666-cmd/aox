@@ -1,14 +1,14 @@
 ---
 name: aox
 metadata:
-  version: "4.3.0"
+  version: "4.4.0"
 description: >-
-  aox（Agent Orchestration Matrix · 开源通用、跨设备自适应多模型弹性编排武器）。面向任意项目类型与任意设备算力组合，基于零 Key 公开权威评测源（Epoch ECI 纯模型智力 + LMArena 多赛道 + Terminal-Bench 4.1「CLI Agent + 模型」组合实战）收敛出「1 智力分 + 3 项能力倾向（推理/工程/写作）」，让当前最优秀的模型与壳子组合承担最重要且最适合的工作，严格禁止能力一般的模型介入高复杂度核心任务；按真实接入阵容求协作最优解（绝不刚性套公式），支持本机持久化记录无额度接口、模型能力校准与可替代生态位。支持 T3 原生 delegate_task、本地 CLI/ACP 与本地 HTTP 推理三传输层。
+  aox（Agent Orchestration Matrix · 开源通用、跨设备自适应多模型弹性编排武器）。面向任意项目类型与成熟 Agent 桌面端（T3 Code / Codex / Antigravity / Claude Code / OpenCode），坚持强 Agent 化约束与三源零 Key 公开权威评测（Epoch ECI + LMArena + Terminal-Bench 4.1），收敛为「1 智力分 + 3 项能力倾向（推理/工程/写作）」，让当前最优秀模型与壳子承担最重要且最适合的工作、隔离弱模型；支持按任务切片动态扇出（突破 4 路、显式允许同厂牌同模型并发多开），并持久记录本机无额度接口、多模型 ACP 壳子登记与可替代生态位。
 ---
 
-# aox · 通用自适应多模型编排协议（v4.3.0）
+# aox · 通用自适应多模型编排协议（v4.4.0）
 
-**第一原则**：能力对齐优先于凑人数、**让当前最优秀的模型做最重要且最适合的事情、能力一般的模型绝不介入复杂工作**、按真实接入阵容求最优解（绝不刚性套公式）。本协议本体保持开源中立，只引用抽象生态位、能力评级与复杂度门槛，绝不写死具体模型版本号；全部默认生态位与能力画像位于 [registry/providers.json](registry/providers.json)，个人红线通过 `presets/` → 本机 `policy.json` 叠加，本机无额度接口、模型能力校准与生态位替代持久化于本机 `local_config.json`。
+**第一原则**：能力对齐优先于凑人数、**让当前最优秀的模型做最重要且最适合的事情、能力一般的模型绝不介入复杂工作**、**模型选型与并发路数彻底正交**（显式支持超 4 路与同厂牌同模型多实例并发）、**强 Agent 化约束**（云端成员须经成熟 Agent/ACP 壳子入列，`aox` 零云端密钥）。本协议本体保持开源中立，只引用抽象生态位、能力评级与复杂度门槛，绝不写死具体模型版本号；全部默认生态位与能力画像位于 [registry/providers.json](registry/providers.json)，个人红线通过 `presets/` → 本机 `policy.json` 叠加，本机无额度接口、多模型壳子登记、能力校准与生态位替代持久化于本机 `local_config.json`。
 
 ---
 
@@ -40,6 +40,7 @@ description: >-
 - **触发 `advise`（精锐督导 · `advisor`）**：涉及新架构、0→1 系统/机制设计、多路线高代价选型；涉及不可逆变更（大重构、改 Schema、对外发布、改核心规范）；或同一疑难连续 2 轮未收敛。其中**重大 0→1 选型且具备 ≥2 个达标异源强核**时，可选走 `blind` 独立盲推收敛范式（先独立盲出防锚定 → 主控写明取舍依据合稿 → 必要时 ≤1–2 轮交叉审校）。
 - **人工拍板门禁（重型写前闸口）**：凡涉及新架构、不可逆变更或高代价选型，必须在呈交完整方案与取舍依据并**经用户明确拍板确认后**，才启动 `build` 写任务（常规小改动与明确修复无需繁琐打断）。
 - **触发 `build` / `investigate`（多线程主力 · `builder-*` / `scanner` / `scout-*`）**：涉及写代码、源码深查、数据分析/仿真；存在 ≥2 个物理独立模块、文件域或内外信源，并行明显更快更准；或需要对应专精检索生态位。
+  - **并发扇出与同厂牌多开原则**：并发总路数由**真实可并行的独立切片数**决定，不按接入厂牌数机械限死（可按需突破 4 路，默认只读并发上限 10 路、受控写并发上限 6 路）；**显式允许同厂牌同模型同时展开多个子实例**（例如 4 个独立工程模块全最适合同一强核，直接并发开 4 个同厂牌实例，严禁为了“凑齐不同厂牌”拉不适合的模型充数）；仅对本机标为 `limited` 的接口收窄单通道并发（≤2 路）。
 - **触发 `local-worker`（本地零 Token 卸载）**：观测到在线本地模型且存在大批量/重复/定期低门槛预处理任务。
 - **触发 `review`（独立硬伤审查 · `reviewer-*` / `advisor`）**：实质性功能、重构或重磅方案交付前。
 - **全部未命中**：`coordinator` 单兵直接解决。
@@ -52,7 +53,7 @@ description: >-
 | :--- | :--- | :--- | :--- |
 | [modes/advise.md](modes/advise.md) | 判断与规划 | 只读 | 高复杂前置督导（`supervise`）、双脑盲推（`blind`）、死结快问（`quick`） |
 | [modes/investigate.md](modes/investigate.md) | 事实与证据 | 只读 | 分域查码、数据取证、多文档并发扫描、内外情报与 `local-worker` 批量初筛 |
-| [modes/build.md](modes/build.md) | 代码或文档变更 | 可写 | 模块开发、脚本仿真、独立文档精修（受控写域，2～6 路并行） |
+| [modes/build.md](modes/build.md) | 代码或文档变更 | 可写 | 模块开发、脚本仿真、独立文档精修（受控写域，2～6 路并行，支持同厂牌多开） |
 | [modes/review.md](modes/review.md) | 对变更的裁决 | 只读 | 改动硬伤审查（自动带 diff）、底座审计、毒舌红队（二轮保留即结案） |
 
 ---
@@ -62,8 +63,9 @@ description: >-
 严格区分三层状态，互不覆盖：
 1. **政策红线（`policy.json`）**：合规/个人禁用通道或白名单，不可绕过。
 2. **临时冷却（`state.json`）**：偶发 429/503 短时退避，到期自动恢复。
-3. **本机持久配置（`local_config.json`）**：随机器持久保存（升级与切换预设永不覆盖），统一承载三类本机实情：
-   - **接口额度状态（`interfaces`）**：支持精确模型与通配（`available` / `limited` / `no_quota` / `disabled`）；`no_quota`/`disabled` 永久避让，`limited` 自动切轻档且避开批量杂活。
+3. **本机持久配置（`local_config.json`）**：随机器持久保存（升级与切换预设永不覆盖），统一承载四类本机实情：
+   - **接口额度状态（`interfaces`）**：支持精确模型与通配（`available` / `limited` / `no_quota` / `disabled`）；`no_quota`/`disabled` 永久避让，`limited` 自动切轻档、避开批量杂活并收窄同通道并发。
+   - **多模型 Agent 壳子登记（`agents`）**：坚持强 Agent 化约束——无原生 CLI 的纯模型须装入成熟 ACP 壳子（如 `OpenCode` / `dsh`）并由壳子自身管理 API 认证与缓存，`aox` 仅通过 `config agent add <cli_id> <model>` 登记其托管模型 ID（零密钥落盘），即可自动入列参与评级、门禁与调度。
    - **模型当前能力校准（`modelRatings`）**：优先级高于外部权威榜缓存；遇到刚发布未上榜的新模型或某模型近期异常需踢出复杂工作时，随时通过 `config rate set` 校准其智力分、3 项倾向或 `maxComplexity`（陌生未知且未上榜模型默认保守按 `B/medium` 准入，不自动放进复杂位）。
    - **可替代生态位（`niches`）**：为受影响生态位设定有序替代者（模型、通道通配、`local-worker` 仅限只读低复杂位、或 `coordinator-native` 主控直出）；绑定复杂位时默认校验能力门槛（除非显式 `--force`）。
 
@@ -77,8 +79,14 @@ description: >-
 
 ---
 
-## 四、确定性引擎入口（按需调用，T3 端内零强依赖）
+## 四、确定性引擎入口（成熟桌面端 Codex / Antigravity / Claude Code / OpenCode 直调，T3 端内按需调用）
 
-```powershell
+```bash
+# 基础观测、规划、配置与单任务派发（离开 T3 时自动通过宿主环境变量识别主控，亦可用 --host 覆盖）
 python -B -X utf8 <skill_dir>/engine/cli.py <bench|assess|plan|config|setup|show|preset|resolve|run|local|diff|snapshot|recover|sync|doctor>
+
+# 非 T3 桌面端并发多路派单（支持突破 4 路与同厂牌多实例并发，stdin 管道免写临时文件；并行写须带 contract 与 acceptance）
+python -B -X utf8 <skill_dir>/engine/cli.py run --plan - <<'JSON'
+{"jobs":[{"mode":"investigate","folder":".","role":"builder-fast","prompt":"分片A"},{"mode":"investigate","folder":".","role":"builder-fast","prompt":"分片B"}]}
+JSON
 ```

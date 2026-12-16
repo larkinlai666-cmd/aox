@@ -16,7 +16,8 @@ from .registry import PolicyError
 def child_env():
     env = os.environ.copy()
     for key in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID",
-                "CODEX_CI", "CODEX_SANDBOX", "CLAUDECODE"):
+                "CODEX_CI", "CODEX_SANDBOX", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+                "OPENCODE", "OPENCODE_SESSION_ID", "OPENCODE_CLIENT"):
         env.pop(key, None)
     env.update(AOX_ACTIVE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
     return env

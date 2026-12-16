@@ -126,6 +126,7 @@ def default_local_config():
         "interfaces": {},
         "niches": {},
         "modelRatings": {},
+        "agents": {},
         "preferences": {
             "autoSuggestSubstitutes": True,
             "preferHeterogeneous": True,
@@ -296,9 +297,23 @@ def validate_local_config(data, registry=None):
     interfaces = data.get("interfaces", {})
     niches = data.get("niches", {})
     ratings = data.get("modelRatings", {})
+    agents = data.get("agents", {})
     prefs = data.get("preferences", {})
-    if not isinstance(interfaces, dict) or not isinstance(niches, dict) or not isinstance(ratings, dict) or not isinstance(prefs, dict):
+    if (not isinstance(interfaces, dict) or not isinstance(niches, dict)
+            or not isinstance(ratings, dict) or not isinstance(agents, dict)
+            or not isinstance(prefs, dict)):
         raise ValueError("Invalid local_config sections")
+    for cli_id, entries in agents.items():
+        if not isinstance(cli_id, str) or not cli_id.strip() or not _SAFE_TOKEN.fullmatch(cli_id.strip()):
+            raise ValueError(f"Invalid agent harness cliId: {cli_id!r}")
+        if not isinstance(entries, list):
+            raise ValueError(f"Agent model list for {cli_id!r} must be a list")
+        for item in entries:
+            if not isinstance(item, dict):
+                raise ValueError(f"Agent model entry for {cli_id!r} must be a JSON object")
+            m = item.get("model")
+            if not isinstance(m, str) or not m.strip() or "*" in m or not _SAFE_TOKEN.fullmatch(m.strip()):
+                raise ValueError(f"Invalid concrete model ID {m!r} for agent {cli_id!r}")
     for key, entry in interfaces.items():
         normalize_interface_key(key, registry)
         if not isinstance(entry, dict) or entry.get("status") not in VALID_QUOTA_STATUSES:
@@ -344,6 +359,7 @@ def read_local_config():
     base["interfaces"] = dict(raw.get("interfaces", {}))
     base["niches"] = dict(raw.get("niches", {}))
     base["modelRatings"] = dict(raw.get("modelRatings", {}))
+    base["agents"] = {k: list(v) for k, v in (raw.get("agents") or {}).items()}
     base["preferences"].update(raw.get("preferences", {}))
     return base
 
@@ -732,6 +748,82 @@ def clear_niche_substitutes(role):
 
     cfg = _update_local_config(mutate)
     return existed[0], cfg
+
+
+def registered_agent_models(local_cfg, cli_id=None):
+    """Return host-local registered models for multi-model ACP/CLI harnesses (e.g. opencode, dsh)."""
+    agents = (local_cfg or {}).get("agents") or {}
+    if cli_id is not None:
+        return list(agents.get(cli_id, []))
+    return {k: list(v) for k, v in agents.items() if v}
+
+
+def add_agent_models(cli_id, models, *, note="", registry=None):
+    """Register one or more concrete model IDs hosted behind an installed CLI/ACP harness (e.g. opencode)."""
+    from .registry import check_policy, load_registry
+    reg = load_registry() if registry is None else registry
+    cid = str(cli_id or "").strip().casefold()
+    catalog = {row["id"]: row for row in reg.get("cliCatalog", [])}
+    if cid not in catalog:
+        raise ValueError(f"Unknown CLI/ACP agent harness {cli_id!r}; expected one of {sorted(catalog)}")
+    row = catalog[cid]
+    driver = row.get("driverKind", row["kind"])
+    clean_models = []
+    for raw in models:
+        m = str(raw or "").strip()
+        if not m or "*" in m or not _SAFE_TOKEN.fullmatch(m):
+            raise ValueError(f"Invalid concrete model ID {raw!r} for agent {cid!r}")
+        check_policy(reg, driver, cid, m)
+        if cid != driver:
+            check_policy(reg, cid, cid, m)
+        if not any(x.casefold() == m.casefold() for x in clean_models):
+            clean_models.append(m)
+    if not clean_models:
+        raise ValueError("Expected at least one model ID")
+
+    def mutate(cfg):
+        now = time.time()
+        existing = list(cfg.setdefault("agents", {}).get(cid, []))
+        for m in clean_models:
+            entry = {"model": m, "note": str(note or "").strip(), "updatedAt": now}
+            idx = next((i for i, item in enumerate(existing) if item["model"].casefold() == m.casefold()), None)
+            if idx is None:
+                existing.append(entry)
+            else:
+                existing[idx] = entry
+        cfg["agents"][cid] = existing
+
+    cfg = _update_local_config(mutate)
+    return cid, list(cfg["agents"][cid]), cfg
+
+
+def remove_agent_model(cli_id, model, *, registry=None):
+    cid = str(cli_id or "").strip().casefold()
+    target = str(model or "").strip().casefold()
+    removed = [False]
+
+    def mutate(cfg):
+        items = list(cfg.setdefault("agents", {}).get(cid, []))
+        kept = [item for item in items if item["model"].casefold() != target]
+        removed[0] = len(kept) != len(items)
+        if kept:
+            cfg["agents"][cid] = kept
+        else:
+            cfg["agents"].pop(cid, None)
+
+    cfg = _update_local_config(mutate)
+    return cid, removed[0], cfg
+
+
+def clear_agent_models(cli_id, *, registry=None):
+    cid = str(cli_id or "").strip().casefold()
+    existed = [False]
+
+    def mutate(cfg):
+        existed[0] = cfg.setdefault("agents", {}).pop(cid, None) is not None
+
+    cfg = _update_local_config(mutate)
+    return cid, existed[0], cfg
 
 
 def reset_local_config():

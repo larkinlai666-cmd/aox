@@ -58,6 +58,8 @@ AGENT_CHANNEL_MAP = {
     "kimi": "kimi",
     "kimi-code": "kimi",
     "kimi-cli": "kimi",
+    "opencode": "opencode",
+    "dsh": "dsh",
 }
 
 # Only 5 compact slices from LMArena to feed the 3 converged tendencies (reasoning, coding, writing).
@@ -80,8 +82,8 @@ _TRAILING_DATE_RE = re.compile(r"(?:[-_\s](?:202\d(?:[-_]?\d{2}){1,2}|\d{4}))+$"
 _TRAILING_EFFORT_RE = re.compile(r"(?:[-_](?:xhigh|latest|preview|exp))+$", re.I)
 _VERSION_DASH_RE = re.compile(r"(?<=\d)-(?=\d+(?:$|[^0-9bmk]))", re.I)
 _WEAK_VARIANT_RE = re.compile(
-    r"(?:distill|[-_](?:mini|nano|micro|tiny|lite|small)(?:$|[-_:@])|"
-    r"[-_:](?:0\.\d+|[1-9](?:\.\d+)?|1[0-4](?:\.\d+)?)b(?:$|[-_:@]))",
+    r"(?:distill|[-_:@](?:mini|nano|micro|tiny|lite|small)(?:$|[-_:@])|"
+    r"[-_:@](?:0\.\d+|[1-9](?:\.\d+)?|1[0-4](?:\.\d+)?)b(?:$|[-_:@]))",
     re.I,
 )
 _CHANNEL_PREFIXES = frozenset({
@@ -856,7 +858,7 @@ def benchmark_cache_status(cache=None, *, now=None):
     }
 
 
-def lookup_benchmark(model, *, cache=None, channel=None, allow_stale=False, now=None):
+def lookup_benchmark(model, *, cache=None, channel=None, allow_stale=False, now=None, aliases=None):
     """Exact canonical-slug lookup in benchmark cache with strictly isolated (agentChannel + model) overlay.
 
     Never fuzzy-matches weak variants to flagships and never leaks one agent channel's
@@ -882,12 +884,17 @@ def lookup_benchmark(model, *, cache=None, channel=None, allow_stale=False, now=
     if not slug:
         return None, None
 
-    alt = None if _WEAK_VARIANT_RE.search(str(model)) else re.sub(r"-(?:preview|latest|exp|instruct)$", "", slug)
+    is_weak = bool(_WEAK_VARIANT_RE.search(str(model)))
+    alt = None if is_weak else re.sub(r"-(?:preview|latest|exp|instruct)$", "", slug)
+    alias_map = aliases if isinstance(aliases, dict) else {}
 
     matched_slug = None
     base_rec = None
     if slug in models:
         matched_slug, base_rec = slug, models[slug]
+    elif not is_weak and slug in alias_map and alias_map[slug] in models:
+        alias_slug = alias_map[slug]
+        matched_slug, base_rec = alias_slug, models[alias_slug]
     elif alt and alt in models:
         matched_slug, base_rec = alt, models[alt]
 

@@ -67,19 +67,61 @@ def payload(root):
 def standard_targets(home=None):
     home = Path(home or Path.home())
     targets = [home / path / "aox" for path in (".agents/skills", ".codex/skills", ".gemini/config/skills")]
+    # Mature desktop hosts: automatically included when that host's config root exists on this machine.
+    for host_root, rel_skills in (
+        (".gemini/antigravity", ".gemini/antigravity/skills"),
+        (".claude", ".claude/skills"),
+        (".config/opencode", ".config/opencode/skills"),
+    ):
+        if (home / host_root).is_dir():
+            targets.append(home / rel_skills / "aox")
     providers = home / ".t3/userdata/providers/antigravity"
     targets += [p / "config/skills/aox" for p in sorted(providers.glob("*")) if p.is_dir()]
     return targets
 
 
+_STANDARD_SKILL_PARENTS = (
+    ".agents/skills",
+    ".codex/skills",
+    ".gemini/config/skills",
+    ".gemini/antigravity/skills",
+    ".claude/skills",
+    ".config/opencode/skills",
+)
+
+
+def _allowed_standard_parents(home_root):
+    allowed = set()
+    for rel in _STANDARD_SKILL_PARENTS:
+        p = home_root / rel
+        if p.resolve() == p:
+            allowed.add(os.path.normcase(str(p)))
+    t3_base = home_root / ".t3/userdata/providers/antigravity"
+    if t3_base.is_dir() and t3_base.resolve() == t3_base:
+        for prov in sorted(t3_base.glob("*")):
+            if not prov.is_dir() or prov.resolve() != prov:
+                continue
+            skills = prov / "config/skills"
+            if skills.resolve() == skills:
+                allowed.add(os.path.normcase(str(skills)))
+    return allowed
+
+
 def _roots(standard, extra, *, home=None):
     home_root = Path(home or Path.home()).resolve()
+    allowed_parents = _allowed_standard_parents(home_root)
     result = []
     seen = set()
     for p in standard:
         path = Path(p).expanduser().absolute()
+        if path.is_symlink():
+            continue
         resolved = path.resolve()
         if not resolved.is_relative_to(home_root):
+            continue
+        if resolved.name.casefold() != "aox":
+            continue
+        if os.path.normcase(str(resolved.parent)) not in allowed_parents:
             continue
         key = os.path.normcase(str(resolved))
         if key not in seen:
@@ -113,7 +155,7 @@ def _version(root):
 def sync(targets=(), apply=False, *, source=ROOT, home=None):
     source = Path(source).resolve()
     files, version = payload(source), _version(source)
-    known = [p for p in standard_targets(home) if p.parent.is_dir()]
+    known = [p for p in standard_targets(home) if p.parent.is_dir() or p.parent.parent.is_dir()]
     results = []
     for dest in _roots(known, targets, home=home):
         if dest.resolve() != dest or dest == source or dest.is_relative_to(source) or source.is_relative_to(dest):

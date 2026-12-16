@@ -1,5 +1,6 @@
 """Local dispatch and bounded fan-out. The registry owns model selection."""
 import concurrent.futures
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import re
@@ -145,6 +146,32 @@ def execute(row, executable, target, folder, prompt, readonly, job):
             attachment.unlink(missing_ok=True)
 
 
+_ADVISOR_VENDOR_PREFIXES = frozenset({
+    "openai", "anthropic", "google", "gemini", "xai", "moonshot", "moonshotai",
+    "alibaba", "deepseek", "openrouter", "bedrock", "vertex", "antigravity",
+    "codex", "claude", "grok", "kimi", "cursor", "opencode", "dsh",
+})
+
+
+def _strip_vendor_prefix_only(model):
+    low = str(model or "").strip().casefold()
+    if "/" in low:
+        pfx, rest = low.split("/", 1)
+        if rest and pfx in _ADVISOR_VENDOR_PREFIXES:
+            return rest
+    return low
+
+
+def _is_registered_acp_advisor_model(registry, model):
+    low = str(model or "").strip().casefold()
+    stripped = _strip_vendor_prefix_only(model)
+    for cand in registry["roles"]["advisor"]["candidates"]:
+        cand_low = str(cand["model"]).strip().casefold()
+        if low == cand_low or stripped == cand_low:
+            return True
+    return False
+
+
 def _uses_acp_for_role(row, registry, role):
     if not row:
         return False
@@ -157,7 +184,7 @@ def _check_acp_advisor_registration(registry, catalog, role, cli_id, model):
     row = catalog.get(cli_id)
     if role != "advisor" or not _uses_acp_for_role(row, registry, role):
         return
-    if not any(x["model"] == model for x in registry["roles"][role]["candidates"]):
+    if not _is_registered_acp_advisor_model(registry, model):
         raise PolicyError("ACP advisor requires a registered advisor model")
 
 
@@ -216,8 +243,6 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
                 raise PolicyError("An explicit ACP catalog model is required")
             spec = registry["roles"][role]
             matched = next((c for c in spec["candidates"] if c["model"] == model), {})
-            if role == "advisor" and not matched:
-                raise PolicyError("ACP advisor requires a registered advisor model")
             q_status, _, _ = interface_status(
                 local_cfg, provider=provider, driver=row["kind"],
                 cli_id=cli, model=model, registry=registry,
@@ -297,6 +322,15 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
                         "allowBelowFloor": sub.get("allowBelowFloor") is True,
                         "substituted": True, "nicheSource": "local_niche_substitute",
                     })
+        # 1b. Include host-local registered multi-model agent entries (e.g. opencode/deepseek/deepseek-v4-pro).
+        for agent_cli, entries in (local_cfg.get("agents") or {}).items():
+            for item in entries:
+                am = item.get("model")
+                if am and same_model(agent_cli, am, agent_cli, model, registry):
+                    sig = (agent_cli, am)
+                    if sig not in seen_cm:
+                        seen_cm.add(sig)
+                        matched_cands.append({"provider": agent_cli, "cliId": agent_cli, "model": am, "options": {}})
         # 2. Include registered candidates from this role, then across all roles.
         for rspec in (registry["roles"][role], *[v for k, v in registry["roles"].items() if k != role]):
             for c in rspec.get("candidates", []):
@@ -418,7 +452,7 @@ def _violations(before, after, allowed, profile):
     return bad
 
 
-def dispatch(job, registry, discovered, allowed):
+def dispatch(job, registry, discovered, allowed, *, slot_allocator=None):
     card, role, folder = job["card"], job["role"], job["folder"]
     readonly = card["access"] == "read"
     catalog = {row["id"]: row for row in registry["cliCatalog"]}
@@ -463,8 +497,10 @@ def dispatch(job, registry, discovered, allowed):
                                                  local_config=local_cfg)
             if entry:
                 entry = dict(entry, draftNotice=registry["roles"][role].get("draftNotice"))
-                result = transport_local.run_local(entry, prompt, timeout=job.get("timeout", 120),
-                                                   local_config=local_cfg)
+                local_ctx = slot_allocator("local", entry["model"], None) if slot_allocator is not None else nullcontext()
+                with local_ctx:
+                    result = transport_local.run_local(entry, prompt, timeout=job.get("timeout", 120),
+                                                       local_config=local_cfg)
                 result["transport"] = "local"
                 attempts.append({"cliId": "local", "model": entry["model"], "exitCode": result["exitCode"]})
             else:
@@ -537,8 +573,10 @@ def dispatch(job, registry, discovered, allowed):
                 if not entry:
                     continue
                 entry = dict(entry, draftNotice=registry["roles"]["local-worker"].get("draftNotice"))
-                result = transport_local.run_local(entry, prompt, timeout=job.get("timeout", 120),
-                                                   local_config=local_cfg)
+                local_ctx = slot_allocator("local", entry["model"], None) if slot_allocator is not None else nullcontext()
+                with local_ctx:
+                    result = transport_local.run_local(entry, prompt, timeout=job.get("timeout", 120),
+                                                       local_config=local_cfg)
                 result.update(
                     transport="local",
                     substituted=bool(target.get("substituted", False)),
@@ -555,24 +593,31 @@ def dispatch(job, registry, discovered, allowed):
                 continue
             row = catalog[cli]
             check_policy(registry, row["kind"], cli, model)
+            _check_acp_advisor_registration(registry, catalog, role, cli, model)
             executable = discovered[cli]
             stem = Path(executable).stem.casefold()
             for actual in catalog.values():
                 if stem in {name.casefold() for name in (*actual["find"], actual["id"], actual.get("driverKind", ""))}:
                     check_policy(registry, actual["kind"], actual["id"], model)
-            before = guardrails.snapshot(job["profile"].root)
-            start = time.monotonic()
-            reason = None
-            try:
-                result = execute(row, executable, target, folder, prompt, readonly, job)
-            except Exception as exc:
-                # Even malformed provider output must pass the post-run audit.
-                if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
-                    reason = "timeout"
-                result = {"exitCode": 1, "output": str(exc)}
-            latency = round((time.monotonic() - start) * 1000)
-            after = guardrails.snapshot(job["profile"].root)
-            bad = _violations(before, after, allowed, job["profile"])
+            slot_ctx = (
+                slot_allocator(cli, model, target.get("quotaStatus"))
+                if slot_allocator is not None
+                else nullcontext()
+            )
+            with slot_ctx:
+                before = guardrails.snapshot(job["profile"].root)
+                start = time.monotonic()
+                reason = None
+                try:
+                    result = execute(row, executable, target, folder, prompt, readonly, job)
+                except Exception as exc:
+                    # Even malformed provider output must pass the post-run audit.
+                    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                        reason = "timeout"
+                    result = {"exitCode": 1, "output": str(exc)}
+                latency = round((time.monotonic() - start) * 1000)
+                after = guardrails.snapshot(job["profile"].root)
+                bad = _violations(before, after, allowed, job["profile"])
             result.update(cliId=cli, model=model, latencyMs=latency)
             if local and not local_override_targets:
                 result.update(localUnavailable=True, fallbackRole=route_role)
@@ -668,13 +713,47 @@ def run_plan(plan):
                 owned.append(key)
             job["prompt"] += "\n" + json.dumps({k: plan[k] for k in ("contract", "acceptance")}, ensure_ascii=False)
     discovered = _discovered(registry)
+    local_cfg = read_local_config()
+    allow_same_vendor = bool(registry["policies"].get("allowSameVendorParallel", True))
+    per_prov = registry["policies"].get("perProviderMaxParallel") or {"default": 6, "limited": 2}
+    per_prov_default = 1 if not allow_same_vendor else max(1, int(per_prov.get("default", 6)))
+    per_prov_limited = 1 if not allow_same_vendor else max(1, min(per_prov_default, int(per_prov.get("limited", 2))))
     advisor_slots = threading.Semaphore(limits["advisor"])
+    provider_slots = {}
+    provider_slots_guard = threading.Lock()
+
+    @contextmanager
+    def _allocate_attempt_slots(cli_id, model_id, quota_status=None):
+        from .local_config import canonical_channel
+        ch = canonical_channel(cli_id, registry)
+        q_status = quota_status
+        if q_status != "limited":
+            q_status, _, _ = interface_status(
+                local_cfg, provider=cli_id, cli_id=cli_id, model=model_id or "*", registry=registry
+            )
+        with provider_slots_guard:
+            base_key = (ch, "all")
+            if base_key not in provider_slots:
+                provider_slots[base_key] = threading.Semaphore(per_prov_default)
+            base_sem = provider_slots[base_key]
+            lim_sem = None
+            if q_status == "limited":
+                lim_key = (ch, "limited")
+                if lim_key not in provider_slots:
+                    provider_slots[lim_key] = threading.Semaphore(per_prov_limited)
+                lim_sem = provider_slots[lim_key]
+        with base_sem:
+            if lim_sem is not None:
+                with lim_sem:
+                    yield
+            else:
+                yield
 
     def work(job, allowed):
         if job["role"] == "advisor":
             with advisor_slots:
-                return dispatch(job, registry, discovered, allowed)
-        return dispatch(job, registry, discovered, allowed)
+                return dispatch(job, registry, discovered, allowed, slot_allocator=_allocate_attempt_slots)
+        return dispatch(job, registry, discovered, allowed, slot_allocator=_allocate_attempt_slots)
 
     # Separate read and write phases so a sibling writer cannot invalidate
     # a read-only snapshot. In a shared workspace only group attribution is possible.

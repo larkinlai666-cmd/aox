@@ -55,6 +55,11 @@ class Fixture(unittest.TestCase):
             (self.bin / "git").symlink_to(git)
             search = str(self.bin)
         env = {"PATH": search, "AOX_LOCAL_ENDPOINTS": "", "AOX_STATE_DIR": str(self.base / "state"), "AOX_ACTIVE": "0",
+               "AOX_DISABLE_GUI_PATH_FALLBACK": "1",
+               "ANTIGRAVITY_AGENT": "", "ANTIGRAVITY_CONVERSATION_ID": "",
+               "CODEX_THREAD_ID": "", "CODEX_CI": "", "CODEX_SANDBOX": "",
+               "CLAUDECODE": "", "CLAUDE_CODE_ENTRYPOINT": "",
+               "OPENCODE": "", "OPENCODE_SESSION_ID": "", "OPENCODE_CLIENT": "",
                "GIT_CEILING_DIRECTORIES": str(self.base), "GIT_CONFIG_NOSYSTEM": "1",
                "HOME": str(self.base / "home"), "USERPROFILE": str(self.base / "home"),
                "TEMP": tmp.name, "TMP": tmp.name, "TMPDIR": tmp.name, "LC_ALL": "C"}

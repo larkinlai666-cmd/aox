@@ -100,6 +100,12 @@ def _effective_registry(root, preset=None):
             or not all(_strings(v) for v in policy["driverModelAllowlist"].values())
             or not all(type(v) is int and v > 0 for v in policy["maxParallel"].values())):
         raise PolicyError("Invalid driver restrictions or concurrency limits")
+    per_prov = policy.get("perProviderMaxParallel")
+    if per_prov is not None:
+        if not isinstance(per_prov, dict) or not all(type(v) is int and v > 0 for v in per_prov.values()):
+            raise PolicyError("Invalid perProviderMaxParallel limits")
+    if "allowSameVendorParallel" in policy and type(policy["allowSameVendorParallel"]) is not bool:
+        raise PolicyError("allowSameVendorParallel must be a boolean")
     learning = policy["adaptiveLearning"]
     if (type(learning["enabled"]) is not bool
             or type(learning["failureRateDemotionThreshold"]) not in (float, int)
@@ -187,13 +193,42 @@ def clear_preset():
         (folder / "policy.json").unlink(missing_ok=True)
 
 
+def _gui_fallback_bin_dirs():
+    """Fallback user/package binary dirs when GUI desktop apps launch with a minimal PATH."""
+    if os.environ.get("AOX_DISABLE_GUI_PATH_FALLBACK") == "1":
+        return []
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin",
+        home / ".opencode" / "bin",
+        home / ".npm-global" / "bin",
+        home / ".volta" / "bin",
+        home / ".asdf" / "shims",
+    ]
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "npm")
+        if local_appdata:
+            candidates.extend([Path(local_appdata) / "pnpm", Path(local_appdata) / "Programs"])
+    else:
+        candidates.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
+    return [str(p) for p in candidates if p.is_dir()]
+
+
 def discover_clis(registry):
     def version_key(path):
         return tuple((int(s) if s.isdigit() else s.casefold()) for s in re.split(r"(\d+)", path))
 
+    raw_path = os.environ.get("PATH", "")
+    extra_dirs = _gui_fallback_bin_dirs()
+    search_parts = [p for p in [raw_path, *extra_dirs] if p]
+    search_path = os.pathsep.join(dict.fromkeys(search_parts)) if search_parts else None
+
     found = {}
     for row in registry["cliCatalog"]:
-        path = next((p for name in row["find"] if (p := shutil.which(name))), None)
+        path = next((p for name in row["find"] if (p := shutil.which(name, path=search_path))), None)
         if not path:
             for pattern in row.get("paths", []):
                 paths = [p for p in glob.glob(os.path.expanduser(pattern)) if os.path.isfile(p)
@@ -273,6 +308,15 @@ def _expand_niche_substitutes_for_cli(
             known_by_channel.setdefault(ch, [])
             if not any(x["cliId"] == c["cliId"] and x["model"] == c["model"] for x in known_by_channel[ch]):
                 known_by_channel[ch].append(c)
+    for agent_cli, entries in (local_cfg.get("agents") or {}).items():
+        if agent_cli not in catalog:
+            continue
+        ch = canonical_channel(agent_cli, registry)
+        known_by_channel.setdefault(ch, [])
+        for item in entries:
+            m = item.get("model")
+            if m and not any(x["cliId"] == agent_cli and x["model"] == m for x in known_by_channel[ch]):
+                known_by_channel[ch].append({"provider": agent_cli, "cliId": agent_cli, "model": m, "options": {}})
 
     expanded = []
     for sub in niche_cfg.get("substitutes", []):
@@ -334,6 +378,11 @@ def _expand_niche_substitutes_for_cli(
             for c in known_by_channel.get(ch, []):
                 if discovered is not None and c["cliId"] not in discovered:
                     continue
+                if role == "advisor":
+                    from .transport_cli import _is_registered_acp_advisor_model
+                    row_c = catalog.get(c["cliId"])
+                    if row_c and row_c.get("kind") in ("acp", "kimi") and not _is_registered_acp_advisor_model(registry, c["model"]):
+                        continue
                 try:
                     check_policy(registry, c["provider"], c["cliId"], c["model"])
                     if provider != c["provider"]:
@@ -579,11 +628,18 @@ def candidates(registry, role, state, light=False, local_config=None, discovered
             light=light,
         )
         target, _ = resolve_niche(registry, role, fleet, light=light)
+        catalog_map = {row["id"]: row for row in registry["cliCatalog"]}
         if target and (target.get("cliId") in discovered or target.get("transport") in {"coordinator-native", "local"}):
-            if target.get("belowCapabilityFloor"):
-                dynamic_below.append(target)
-            else:
-                dynamic_qualified.append(target)
+            skip_unreg_acp = False
+            if role == "advisor" and target.get("cliId") in catalog_map:
+                from .transport_cli import _is_registered_acp_advisor_model
+                if catalog_map[target["cliId"]].get("kind") in ("acp", "kimi") and not _is_registered_acp_advisor_model(registry, target.get("model")):
+                    skip_unreg_acp = True
+            if not skip_unreg_acp:
+                if target.get("belowCapabilityFloor"):
+                    dynamic_below.append(target)
+                else:
+                    dynamic_qualified.append(target)
 
     niche_cfg = local_cfg.get("niches", {}).get(role)
     subs = []
@@ -659,5 +715,6 @@ def resolve(registry, caps, roles=None, light=False, state=None, local_models=No
             fleet["localConfig"]["interfaces"]
             or fleet["localConfig"]["niches"]
             or fleet["localConfig"].get("modelRatings")
+            or fleet["localConfig"].get("agents")
         ),
     }

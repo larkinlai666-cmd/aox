@@ -1548,7 +1548,433 @@ class TestExternalBenchmarks(HostCliFixture):
         self.assertEqual(res_clean["pairs"]["codex/kimi-k3"]["raw"], 40.0)
 
 
+class TestV440ConcurrencyAgentsAndDesktopHosts(HostCliFixture):
+    def test_orthogonal_concurrency_same_vendor_fanout_and_limited_cap(self):
+        # 1. Planner exposes explicit concurrencyPolicy & supportsFanOut
+        plan = planner.plan_collaboration(self.reg, caps=real_world_t3_caps(), local_models=[], task="多模块深度重构与实现")
+        cp = plan["strategy"]["concurrencyPolicy"]
+        self.assertTrue(cp["allowSameVendorParallel"])
+        self.assertEqual(cp["maxReadonly"], 10)
+        self.assertEqual(cp["maxWrite"], 6)
+        self.assertEqual(cp["maxPerProviderDefault"], 6)
+        self.assertEqual(cp["maxPerProviderLimited"], 2)
+        wf = {s["role"]: s for s in plan["strategy"]["recommendedWorkflow"]}
+        self.assertTrue(wf["builder-deep"]["supportsFanOut"])
 
+        # 2. run_plan supports >4 (6) concurrent jobs on the SAME vendor/model AND caps limited channels at <=2
+        counter_file = self.base / "watermark.txt"
+        self.install_mock(
+            "codex",
+            f"import os, pathlib, sys, time\n"
+            f"_ = sys.stdin.read()\n"
+            f"p = pathlib.Path({str(counter_file)!r})\n"
+            f"tag = f'{{os.getpid()}}'\n"
+            f"with open(p, 'a', encoding='utf-8') as f: f.write('+' + tag + '\\n')\n"
+            f"time.sleep(0.25)\n"
+            f"with open(p, 'a', encoding='utf-8') as f: f.write('-' + tag + '\\n')\n"
+            f"print('ok')\n",
+        )
 
+        def max_concurrency(path):
+            cur, peak = 0, 0
+            for line in path.read_text(encoding="utf-8").splitlines():
+                cur += 1 if line.startswith("+") else -1
+                peak = max(peak, cur)
+            return peak
 
+        # 6 simultaneous codex jobs via stdin `run --plan -` -> peak concurrency > 4!
+        jobs_6 = {"jobs": [
+            {"mode": "investigate", "folder": str(self.folder), "role": "builder-fast",
+             "cli": "codex", "model": "gpt-6.2-sol", "prompt": f"slice-{i}"}
+            for i in range(6)
+        ]}
+        with patch.dict(os.environ, {"PATH": self.isolated_path()}):
+            proc = run([*CLI, "run", "--plan", "-"], cwd=self.folder, input=json.dumps(jobs_6))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(len(out["jobs"]), 6)
+        self.assertTrue(all(r["exitCode"] == 0 for r in out["jobs"]))
+        self.assertGreaterEqual(max_concurrency(counter_file), 4)
+
+        # Mark codex/gpt-6.2-sol as `limited` -> simultaneous concurrency strictly capped at <= 2!
+        counter_file.unlink()
+        self.cli("config", "quota", "set", "codex/gpt-6.2-sol", "limited", "--reason", "限流保护")
+        with patch.dict(os.environ, {"PATH": self.isolated_path()}):
+            proc_lim = run([*CLI, "run", "--plan", "-"], cwd=self.folder, input=json.dumps(jobs_6))
+        self.assertEqual(proc_lim.returncode, 0, proc_lim.stdout + proc_lim.stderr)
+        self.assertLessEqual(max_concurrency(counter_file), 2)
+
+    def test_strong_agent_opencode_registration_profile_and_gates(self):
+        # 1. `deepseek/deepseek-flash` resolves as B/medium (NOT weak C/low) & aliases to deepseek-v4.1-flash in benchmark cache
+        prof_flash = planner.profile_model(
+            self.reg, model="deepseek/deepseek-flash", provider="opencode", driver="acp", cli_id="opencode", benchmark_cache=None
+        )
+        self.assertEqual((prof_flash["grade"], prof_flash["maxComplexity"]), ("B", "medium"))
+        self.assertIn("cn", prof_flash["strengths"])
+        fake_cache = {
+            "schema": benchmarks.SCHEMA, "fetchedAt": int(time.time()), "ttlDays": 7, "sources": {},
+            "models": {
+                "deepseek-v4.1-flash": {
+                    "displayName": "DeepSeek V4.1 Flash", "intelligence": 80.1, "grade": "B",
+                    "maxComplexity": "medium", "tendencies": {"reasoning": 80.9, "coding": 82.4, "writing": 76.5},
+                    "inclination": ["coding"], "sources": ["epoch-eci", "lmarena"],
+                },
+            },
+            "agentModels": {},
+        }
+        slug, rec = benchmarks.lookup_benchmark(
+            "deepseek/deepseek-flash", cache=fake_cache, channel="opencode", aliases=self.reg["benchmarkAliases"]
+        )
+        self.assertEqual(slug, "deepseek-v4.1-flash")
+        self.assertEqual(rec["intelligence"], 80.1)
+
+        # 2. `config agent add/list/remove/clear` registers models cleanly & respects active policy
+        added = self.cli("config", "agent", "add", "opencode", "deepseek/deepseek-v4-pro", "deepseek/deepseek-flash",
+                         "--note", "DeepSeek via OpenCode")
+        self.assertEqual(added["cliId"], "opencode")
+        self.assertEqual(len(added["models"]), 2)
+        listed = self.cli("config", "agent", "list")
+        self.assertIn("opencode", listed["agents"])
+
+        # Forbidden CLI (claude under agy-codex-opus) is rejected by `config agent add`
+        self.cli("preset", "apply", "agy-codex-opus")
+        bad_add = self.cli("config", "agent", "add", "claude", "claude-opus-5-5", expect_ok=False)
+        self.assertNotEqual(bad_add.returncode, 0)
+        # Registered opencode models survive preset changes
+        self.assertEqual(len(local_config.read_local_config()["agents"]["opencode"]), 2)
+        self.cli("preset", "clear")
+
+        # 3. Fleet discovery promotes registered opencode models out of `unconfirmed` into `activeAgents`
+        fleet = planner.collect_fleet(
+            self.reg, discovered_clis={"opencode": "/fake/opencode"}, local_models=[],
+            local_config=local_config.read_local_config(), benchmark_cache=fake_cache,
+        )
+        self.assertEqual(fleet["unconfirmedChannels"], [])
+        keys = {a["key"] for a in fleet["activeAgents"]}
+        self.assertEqual(keys, {"opencode/deepseek/deepseek-v4-pro", "opencode/deepseek/deepseek-flash"})
+        # Medium roles (`builder-fast`, `scout-cn`) accept opencode DeepSeek; complex `advisor` blocks it!
+        self.assertTrue(planner.passes_niche_gate(self.reg, "builder-fast", fleet["activeAgents"][0])[0])
+        self.assertTrue(planner.passes_niche_gate(self.reg, "scout-cn", fleet["activeAgents"][0])[0])
+        self.assertFalse(planner.passes_niche_gate(self.reg, "advisor", fleet["activeAgents"][0])[0])
+
+        # 4. Wildcard `opencode/*` niche binding & bare `--model deepseek/deepseek-v4-pro` both resolve to opencode!
+        self.cli("config", "niche", "set", "builder-fast", "opencode/*", "--mode", "override")
+        cands = list(registry.candidates(
+            self.reg, "builder-fast", state.read_state(), discovered={"opencode": "/fake/opencode"}
+        ))
+        self.assertEqual([c["cliId"] for c in cands], ["opencode", "opencode"])
+        catalog = {row["id"]: row for row in self.reg["cliCatalog"]}
+        bare = list(transport_cli.local_targets(
+            {"model": "deepseek/deepseek-v4-pro"}, self.reg, "builder-fast", state.read_state(),
+            catalog, discovered={"opencode": "/fake/opencode"},
+        ))
+        self.assertEqual(len(bare), 1)
+        self.assertEqual((bare[0]["cliId"], bare[0]["model"]), ("opencode", "deepseek/deepseek-v4-pro"))
+
+        # Unregistered DeepSeek remains blocked as ACP advisor even if calibrated to 99; registered Opus matches
+        self.cli("config", "rate", "set", "opencode/deepseek/deepseek-v4-pro", "--intelligence", "99", "--grade", "S", "--max-complexity", "high")
+        with self.assertRaises(registry.PolicyError):
+            list(transport_cli.local_targets(
+                {"cli": "opencode", "model": "deepseek/deepseek-v4-pro"}, self.reg, "advisor",
+                state.read_state(), catalog, discovered={"opencode": "/fake/opencode"},
+            ))
+        ok_opus = list(transport_cli.local_targets(
+            {"cli": "opencode", "model": "anthropic/claude-opus-5-5"}, self.reg, "advisor",
+            state.read_state(), catalog, discovered={"opencode": "/fake/opencode"},
+        ))
+        self.assertEqual(len(ok_opus), 1)
+        self.assertEqual(ok_opus[0]["model"], "anthropic/claude-opus-5-5")
+
+        # Cleanup agent entries
+        rm = self.cli("config", "agent", "remove", "opencode", "deepseek/deepseek-flash")
+        self.assertTrue(rm["removed"])
+        clr = self.cli("config", "agent", "clear", "opencode")
+        self.assertTrue(clr["cleared"])
+        self.assertEqual(local_config.read_local_config()["agents"], {})
+
+    def test_four_mature_desktop_hosts_sync_gui_path_and_env_host_detection(self):
+        from engine import sync, transport_acp
+        from test_aox_v4 import write
+        # 1. sync automatically creates skills/aox for installed mature desktop hosts WITHOUT creating dirs for uninstalled ones
+        fake_src = self.base / "fake-source"
+        for rel, body in (
+            ("SKILL.md", "name: aox\n"),
+            ("README.md", "# aox\n"),
+            ("LICENSE", "MIT\n"),
+            ("registry/providers.json", json.dumps({"version": self.reg["version"]})),
+            ("modes/advise.md", "mode\n"),
+            ("engine/cli.py", "ok = True\n"),
+            ("bin/aox.sh", "#!/bin/sh\n"),
+            ("presets/local-first.json", "{}\n"),
+        ):
+            write(fake_src / rel, body)
+        fake_home = self.base / "desktop-home"
+        for d in (".codex", ".gemini/config", ".gemini/antigravity", ".config/opencode"):
+            (fake_home / d).mkdir(parents=True)
+        # Note: `.claude` is intentionally NOT created -> must NOT be created or reported MISSING!
+        res = sync.sync([], apply=True, source=fake_src, home=fake_home)
+        synced = {Path(r["path"]) for r in res}
+        expected = {
+            (fake_home / ".codex/skills/aox").resolve(),
+            (fake_home / ".gemini/config/skills/aox").resolve(),
+            (fake_home / ".gemini/antigravity/skills/aox").resolve(),
+            (fake_home / ".config/opencode/skills/aox").resolve(),
+        }
+        self.assertEqual(synced, expected)
+        self.assertFalse((fake_home / ".claude").exists())
+        doc_rows = {Path(r["path"]): r["status"] for r in sync.doctor([], source=fake_src, home=fake_home)}
+        for p in expected:
+            self.assertEqual(doc_rows[p], "IN_SYNC")
+        self.assertNotIn((fake_home / ".claude/skills/aox").resolve(), doc_rows)
+
+        # 2. GUI minimal PATH still discovers CLIs installed under ~/.opencode/bin and ~/.local/bin
+        oc_bin = fake_home / ".opencode/bin"
+        oc_bin.mkdir(parents=True)
+        fake_oc = oc_bin / ("opencode.exe" if os.name == "nt" else "opencode")
+        fake_oc.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        if os.name != "nt":
+            fake_oc.chmod(0o755)
+        with patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home),
+                                     "PATH": "", "AOX_DISABLE_GUI_PATH_FALLBACK": "0"}):
+            with patch.object(registry, "_gui_fallback_bin_dirs", return_value=[str(oc_bin)]):
+                found = registry.discover_clis(self.reg)
+        self.assertIn("opencode", found)
+
+        # 3. Auto-detect mature desktop host coordinator from env vars & strip host env in child_env()
+        self.assertEqual(planner.detect_host_from_env({"CODEX_THREAD_ID": "t1"}), "codex")
+        self.assertEqual(planner.detect_host_from_env({"ANTIGRAVITY_AGENT": "1"}), "antigravity")
+        self.assertEqual(planner.detect_host_from_env({"CLAUDECODE": "1"}), "claude")
+        self.assertEqual(planner.detect_host_from_env({"OPENCODE_SESSION_ID": "s1"}), "opencode")
+        self.assertIsNone(planner.detect_host_from_env({}))
+
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "codex-desktop-1"}, clear=False):
+            fleet_env = planner.collect_fleet(
+                self.reg,
+                discovered_clis={"codex": "/fake/codex", "antigravity": "/fake/agy"},
+                local_models=[],
+            )
+            self.assertEqual(fleet_env["coordinator"]["providerInstanceId"], "codex")
+            self.assertEqual(fleet_env["coordinator"]["brainFamily"], "openai")
+            self.assertEqual(fleet_env["coordinator"]["source"], "env_host")
+            # Explicit --host still overrides env detection
+            fleet_exp = planner.collect_fleet(
+                self.reg,
+                discovered_clis={"codex": "/fake/codex", "antigravity": "/fake/agy"},
+                local_models=[],
+                host="antigravity/gemini-4-neon",
+            )
+            self.assertEqual(fleet_exp["coordinator"]["providerInstanceId"], "antigravity")
+            self.assertEqual(fleet_exp["coordinator"]["source"], "explicit_host")
+
+        with patch.dict(os.environ, {"OPENCODE": "1", "OPENCODE_SESSION_ID": "s", "CLAUDE_CODE_ENTRYPOINT": "cli"}):
+            cenv = transport_acp.child_env()
+            for k in ("OPENCODE", "OPENCODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT"):
+                self.assertNotIn(k, cenv)
+
+    def test_v440_codex_review_all_nine_hardening_guards(self):
+        from engine import sync
+        from test_aox_v4 import write
+
+        # 1. H1 + M1: Attempt-level concurrency slots cover CLI-only limited, advisor+normal, 503 fallback to limited, and allowSameVendorParallel=False
+        active_lock = __import__("threading").Lock()
+        active_by_cli = {}
+        peak_by_cli = {}
+
+        def fake_execute(row, executable, target, folder, prompt, readonly, job):
+            cid = target["cliId"]
+            if cid == "grok":
+                return {"exitCode": 1, "output": "503 service unavailable", "stderr": "503"}
+            with active_lock:
+                active_by_cli[cid] = active_by_cli.get(cid, 0) + 1
+                peak_by_cli[cid] = max(peak_by_cli.get(cid, 0), active_by_cli[cid])
+            time.sleep(0.12)
+            with active_lock:
+                active_by_cli[cid] -= 1
+            return {"exitCode": 0, "output": "ok"}
+
+        # 1a. CLI-only limited (no model on job) + mixed advisor & normal on limited codex -> peak <= 2
+        self.cli("config", "quota", "set", "codex/*", "limited")
+        with patch.object(transport_cli, "_discovered", return_value={"codex": "/fake/codex"}), \
+             patch.object(transport_cli, "execute", side_effect=fake_execute):
+            jobs_mix = {"jobs": [
+                {"mode": "advise", "folder": str(self.folder), "role": "advisor", "cli": "codex", "prompt": "a"},
+                *[{"mode": "investigate", "folder": str(self.folder), "role": "builder-fast", "cli": "codex", "prompt": f"j{i}"} for i in range(4)],
+            ]}
+            res_mix = transport_cli.run_plan(jobs_mix)
+        self.assertEqual(res_mix["exitCode"], 0)
+        self.assertLessEqual(peak_by_cli.get("codex", 0), 2)
+
+        # 1b. Primary grok 503 -> fallback to limited cursor-grok -> peak on cursor-grok <= 2
+        active_by_cli.clear()
+        peak_by_cli.clear()
+        self.cli("config", "reset")
+        self.cli("config", "quota", "set", "cursor/*", "limited")
+        with patch.object(transport_cli, "_discovered", return_value={"grok": "/fake/grok", "cursor-grok": "/fake/cursor-agent"}), \
+             patch.object(transport_cli, "execute", side_effect=fake_execute):
+            jobs_fb = {"jobs": [
+                {"mode": "investigate", "folder": str(self.folder), "role": "scout-global", "prompt": f"s{i}"} for i in range(5)
+            ]}
+            res_fb = transport_cli.run_plan(jobs_fb)
+        self.assertEqual(res_fb["exitCode"], 0)
+        self.assertLessEqual(peak_by_cli.get("cursor-grok", 0), 2)
+
+        # 1c. allowSameVendorParallel=False strictly caps same-vendor peak at 1
+        active_by_cli.clear()
+        peak_by_cli.clear()
+        self.cli("config", "reset")
+        reg_serial = json.loads(json.dumps(self.reg))
+        reg_serial["policies"]["allowSameVendorParallel"] = False
+        with patch.object(transport_cli, "load_registry", return_value=reg_serial), \
+             patch.object(transport_cli, "_discovered", return_value={"codex": "/fake/codex"}), \
+             patch.object(transport_cli, "execute", side_effect=fake_execute):
+            jobs_s = {"jobs": [
+                {"mode": "investigate", "folder": str(self.folder), "role": "builder-fast", "cli": "codex", "model": "gpt-6.2-sol", "prompt": f"p{i}"}
+                for i in range(4)
+            ]}
+            res_s = transport_cli.run_plan(jobs_s)
+        self.assertEqual(res_s["exitCode"], 0)
+        self.assertEqual(peak_by_cli.get("codex", 0), 1)
+
+        # 2. H2 + M2: Strict advisor registration blocks preview/dated Opus & local-override Sonnet, while wildcard [Opus, Sonnet] succeeds on Opus!
+        catalog = {row["id"]: row for row in self.reg["cliCatalog"]}
+        for bad_opus in ("anthropic/claude-opus-5-5-preview", "claude-opus-5-5-20261201", "anthropic/claude-sonnet-5-5"):
+            with self.assertRaises(registry.PolicyError, msg=bad_opus):
+                transport_cli._check_acp_advisor_registration(self.reg, catalog, "advisor", "opencode", bad_opus)
+        self.cli("config", "agent", "add", "opencode", "anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5")
+        self.cli("config", "niche", "set", "advisor", "opencode/*", "--mode", "override")
+        cands_adv = list(transport_cli.local_targets(
+            {}, self.reg, "advisor", state.read_state(), catalog, discovered={"opencode": "/fake/opencode"}
+        ))
+        self.assertEqual([c["model"] for c in cands_adv], ["anthropic/claude-opus-5-5"])
+        # Even via local transport override + allowBelowFloor=True, unregistered Sonnet is blocked at final dispatch boundary!
+        self.cli("config", "niche", "set", "advisor", "opencode/anthropic/claude-sonnet-5-5", "--mode", "override", "--force")
+        ready = transport_cli.prepare(
+            {"mode": "advise", "folder": str(self.folder), "role": "advisor", "prompt": "check",
+             "target": {"transport": "local"}, "allowBelowFloor": True},
+            self.reg, transport_cli.load_modes(self.reg),
+        )
+        with patch.object(transport_cli, "execute", side_effect=AssertionError("unregistered ACP advisor must never execute")):
+            with self.assertRaises(registry.PolicyError):
+                transport_cli.dispatch(ready, self.reg, {"opencode": "/fake/opencode"}, [])
+        self.cli("config", "reset")
+
+        # 3. H3: Symlink escape inside HOME (e.g. .config/opencode/skills -> ~/my-project or .../aox -> ~/my-project) is blocked
+        fake_src = self.base / "h3-src"
+        for rel, body in (
+            ("SKILL.md", "name: aox\n"), ("README.md", "# aox\n"), ("LICENSE", "MIT\n"),
+            ("registry/providers.json", json.dumps({"version": self.reg["version"]})),
+            ("modes/advise.md", "m\n"), ("engine/cli.py", "ok=1\n"), ("bin/aox.sh", "#!/bin/sh\n"),
+            ("presets/local-first.json", "{}\n"),
+        ):
+            write(fake_src / rel, body)
+        h3_home = self.base / "h3-home"
+        victim = h3_home / "my-project"
+        write(victim / "README.md", "DO-NOT-TOUCH")
+        (h3_home / ".config/opencode").mkdir(parents=True)
+        (h3_home / ".codex/skills").mkdir(parents=True)
+        if os.name != "nt":
+            (h3_home / ".config/opencode/skills").symlink_to(victim)
+            (h3_home / ".codex/skills/aox").symlink_to(victim)
+            res_h3 = sync.sync([], apply=True, source=fake_src, home=h3_home)
+            self.assertEqual(res_h3, [])
+            self.assertEqual((victim / "README.md").read_text(encoding="utf-8"), "DO-NOT-TOUCH")
+
+        # 4. H4: OpenCode and dsh ACP harnesses use their real cliId (NOT "acp") for Terminal-Bench agentModels lookup
+        tb_cache = {
+            "schema": benchmarks.SCHEMA, "fetchedAt": int(time.time()), "ttlDays": 7, "sources": {},
+            "models": {
+                "deepseek-v4.1-flash": {
+                    "displayName": "DeepSeek V4.1 Flash", "intelligence": 80.1, "grade": "B",
+                    "maxComplexity": "medium", "tendencies": {"reasoning": 80.9, "coding": 82.4, "writing": 76.5},
+                    "inclination": ["coding"], "sources": ["epoch-eci", "lmarena"],
+                },
+            },
+            "agentModels": {
+                "opencode/deepseek-v4.1-flash": {
+                    "agent": "opencode", "rawAgent": "opencode", "modelSlug": "deepseek-v4.1-flash",
+                    "tbenchAccuracy": 15.0, "tbenchNorm": 40.0, "coding": 40.0, "date": "2026-12-15",
+                },
+                "dsh/deepseek-v4.1-flash": {
+                    "agent": "dsh", "rawAgent": "dsh", "modelSlug": "deepseek-v4.1-flash",
+                    "tbenchAccuracy": 68.0, "tbenchNorm": 98.0, "coding": 98.0, "date": "2026-12-15",
+                },
+            },
+        }
+        p_oc = planner.profile_model(
+            self.reg, model="deepseek/deepseek-flash", provider="opencode", driver="acp", cli_id="opencode", benchmark_cache=tb_cache
+        )
+        p_dsh = planner.profile_model(
+            self.reg, model="deepseek/deepseek-flash", provider="dsh", driver="acp", cli_id="dsh", benchmark_cache=tb_cache
+        )
+        self.assertEqual(p_oc["tendencies"]["coding"], 40.0)
+        self.assertFalse(planner.passes_niche_gate(self.reg, "builder-fast", p_oc)[0])
+        self.assertEqual(p_dsh["tendencies"]["coding"], 98.0)
+        self.assertTrue(planner.passes_niche_gate(self.reg, "builder-fast", p_dsh)[0])
+
+        # 5. M3: Tightened deepseek-flash exemption blocks @lite and compound flash variants even with external cache
+        for bad_m3 in ("deepseek-flash@lite", "deepseek-flash-gpt-6.3-flash", "deepseek-flash-claude-opus-5-5-flash"):
+            pm = planner.profile_model(self.reg, model=bad_m3, provider="opencode", driver="acp", cli_id="opencode", benchmark_cache=tb_cache)
+            self.assertEqual((pm["grade"], pm["maxComplexity"]), ("C", "low"), bad_m3)
+
+        # 6. M4: Wildcard '*' inside agent model IDs (e.g. `deepseek/*`) is rejected
+        bad_wild = self.cli("config", "agent", "add", "opencode", "deepseek/*", expect_ok=False)
+        self.assertNotEqual(bad_wild.returncode, 0)
+
+        # 7. M5: Detected opencode host without registered models yet is NOT hijacked by codex
+        with patch.dict(os.environ, {"OPENCODE_SESSION_ID": "oc-live-1"}, clear=False):
+            fleet_m5 = planner.collect_fleet(
+                self.reg, discovered_clis={"opencode": "/fake/opencode", "codex": "/fake/codex"}, local_models=[]
+            )
+            self.assertEqual(fleet_m5["coordinator"]["providerInstanceId"], "opencode")
+            self.assertEqual(fleet_m5["coordinator"]["source"], "env_host")
+            eff_m5 = planner.with_effective_coordinator(self.reg, fleet_m5)
+            self.assertEqual(eff_m5["coordinator"]["providerInstanceId"], "opencode")
+
+        # 8. Round-2 signoff guards:
+        # 8a. H4: T3 caps with driverKind="acp" & no cliId uses providerInstanceId (opencode/dsh), NOT "acp"
+        t3_acp_caps = {"providers": [
+            {"driverKind": "acp", "providerInstanceId": "opencode", "models": ["deepseek/deepseek-flash"]},
+            {"driverKind": "acp", "providerInstanceId": "dsh", "models": ["deepseek/deepseek-flash"]},
+        ]}
+        t3_fleet = planner.collect_fleet(self.reg, caps=t3_acp_caps, local_models=[], benchmark_cache=tb_cache)
+        by_key = {a["key"]: a for a in t3_fleet["activeAgents"]}
+        self.assertEqual(by_key["opencode/deepseek/deepseek-flash"]["tendencies"]["coding"], 40.0)
+        self.assertEqual(by_key["dsh/deepseek/deepseek-flash"]["tendencies"]["coding"], 98.0)
+
+        # 8b. M2: Dynamic candidates in candidates() never re-inject unregistered ACP advisor (Sonnet) alongside registered Astra
+        self.cli("config", "reset")
+        self.cli("config", "agent", "add", "opencode", "openai/gpt-6.3-astra", "anthropic/claude-sonnet-5-5")
+        self.cli("config", "niche", "set", "advisor", "opencode/*", "--mode", "override")
+        cands_m2 = list(transport_cli.local_targets(
+            {}, self.reg, "advisor", state.read_state(), catalog, discovered={"opencode": "/fake/opencode"}
+        ))
+        self.assertEqual([c["model"] for c in cands_m2], ["openai/gpt-6.3-astra"])
+
+        # 8c. M1: Local transport inference respects perProviderMaxParallel / limited / allowSameVendorParallel=False
+        self.cli("config", "reset")
+        self.cli("config", "quota", "set", "local/*", "limited")
+        loc_active = [0]
+        loc_peak = [0]
+        loc_lock = __import__("threading").Lock()
+
+        def fake_run_local(entry, prompt, timeout=120, local_config=None):
+            with loc_lock:
+                loc_active[0] += 1
+                loc_peak[0] = max(loc_peak[0], loc_active[0])
+            time.sleep(0.12)
+            with loc_lock:
+                loc_active[0] -= 1
+            return {"exitCode": 0, "output": "local-ok"}
+
+        fake_local_models = [{"model": "qwen3:32b", "endpoint": "http://127.0.0.1:11434", "kind": "ollama", "tier": "large"}]
+        with patch.object(transport_cli, "load_registry", return_value=reg_serial), \
+             patch.object(transport_cli.transport_local, "discover_local_models", return_value=fake_local_models), \
+             patch.object(transport_cli.transport_local, "run_local", side_effect=fake_run_local):
+            jobs_loc = {"jobs": [
+                {"mode": "investigate", "folder": str(self.folder), "role": "local-worker", "prompt": f"l{i}"}
+                for i in range(4)
+            ]}
+            res_loc = transport_cli.run_plan(jobs_loc)
+        self.assertEqual(res_loc["exitCode"], 0)
+        self.assertEqual(loc_peak[0], 1)
 
