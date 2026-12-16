@@ -3,8 +3,8 @@
 Pulls objective intelligence & capability tendency signals from three official,
 zero-auth public sources:
   1. Epoch AI ECI (https://epoch.ai/data/eci_scores.csv) -> Pure-model intelligence backbone
-  2. LMArena official HF dataset (lmarena-ai/leaderboard-dataset) -> 3 converged tendencies
-     (reasoning, coding, writing) + fast coverage for newly released frontier models
+  2. LMArena official HF dataset (lmarena-ai/leaderboard-dataset) -> 4 converged tendencies
+     (reasoning, coding, writing, search) + fast coverage for newly released frontier models
   3. Harbor Terminal-Bench 4.1.0 (harbor-framework/terminal-bench) -> Real-world
      (CLI Agent + Model) execution accuracy for coding/engineering work.
 
@@ -27,11 +27,11 @@ import urllib.request
 
 from .state import atomic_json, file_lock, state_dir
 
-SCHEMA = "aox-benchmarks/2"
+SCHEMA = "aox-benchmarks/3"
 CACHE_FILE = "benchmark_cache.json"
 LOCK_FILE = ".benchmark_cache.lock"
 DEFAULT_TTL_DAYS = 7
-USER_AGENT = "aox-benchmarks/4.3"
+USER_AGENT = "aox-benchmarks/0.5"
 
 EPOCH_ECI_URL = "https://epoch.ai/data/eci_scores.csv"
 HF_FILTER_BASE = "https://datasets-server.huggingface.co/filter"
@@ -62,20 +62,26 @@ AGENT_CHANNEL_MAP = {
     "dsh": "dsh",
 }
 
-# Only 5 compact slices from LMArena to feed the 3 converged tendencies (reasoning, coding, writing).
+# 7 compact slices from LMArena to feed the 4 converged tendencies (reasoning, coding, writing, search).
 LMARENA_TRACKS = (
     {"id": "agent_capability", "config": "agent_capability", "where": "\"category\"='overall'", "field": "index_score", "slope": 0.06, "trait": "coding", "weight": 1.3},
     {"id": "webdev", "config": "webdev", "where": "\"category\"='overall'", "field": "rating", "slope": 0.09, "trait": "coding", "weight": 1.0},
     {"id": "text_coding", "config": "text", "where": "\"category\"='coding'", "field": "rating", "slope": 0.25, "trait": "coding", "weight": 1.0},
     {"id": "text_hard_prompts", "config": "text", "where": "\"category\"='hard_prompts'", "field": "rating", "slope": 0.25, "trait": "reasoning", "weight": 1.0},
     {"id": "text_creative_writing", "config": "text", "where": "\"category\"='creative_writing'", "field": "rating", "slope": 0.22, "trait": "writing", "weight": 1.0},
+    {"id": "search", "config": "search", "where": "\"category\"='overall'", "field": "rating", "slope": 0.20, "trait": "search", "weight": 1.2},
+    {"id": "search_factuality", "config": "search_factuality", "where": "\"category\"='overall'", "field": "rating", "slope": 0.20, "trait": "search", "weight": 1.0},
 )
 
-VALID_TENDENCIES = ("reasoning", "coding", "writing")
+CORE_TENDENCIES = ("reasoning", "coding", "writing")
+VALID_TENDENCIES = ("reasoning", "coding", "writing", "search")
 
+_SAFE_PAREN_TOKEN = (
+    r"(?:max|xhigh|high|medium|low|minimal|thinking|reasoning|search|grounding|preview|beta|"
+    r"\d+k|effort[^,)]*|hosted[^,)]*|202\d(?:[-/]?\d{2}){1,2}|[a-z]{3}\s+\d{4}|\d{4})"
+)
 _EFFORT_PARENS_RE = re.compile(
-    r"\s*\((?:max|xhigh|high|medium|low|minimal|none|thinking|reasoning|search|preview|beta|"
-    r"no[\s_-]*thinking|effort[^)]*|hosted[^)]*|\d{4}[-/]\d{2}[-/]?\d{0,2}|[a-z]{3}\s+\d{4})\)\s*",
+    rf"\s*\({_SAFE_PAREN_TOKEN}(?:\s*,\s*{_SAFE_PAREN_TOKEN})*\)\s*",
     re.I,
 )
 _TRAILING_DATE_RE = re.compile(r"(?:[-_\s](?:202\d(?:[-_]?\d{2}){1,2}|\d{4}))+$")
@@ -201,10 +207,17 @@ def derive_max_complexity(intelligence, grade=None):
     return "low"
 
 
-def derive_inclination(tendencies):
-    """Converge 3 tendency scores into 1-2 intuitive inclination labels (or ['balanced'])."""
-    vals = {k: float(tendencies.get(k, 0)) for k in VALID_TENDENCIES}
-    avg = sum(vals.values()) / len(VALID_TENDENCIES)
+def derive_inclination(tendencies, *, measured_traits=None):
+    """Converge tendency scores into 1-2 intuitive inclination labels (or ['balanced']).
+
+    When `measured_traits` is provided and `search` is NOT measured/explicitly calibrated,
+    `search` is excluded from standout inclination labels so unmeasured backfills never
+    create false `search` specialty tags (even after coding overlays shift averages).
+    """
+    include_search = measured_traits is None or "search" in measured_traits
+    dims = VALID_TENDENCIES if include_search else CORE_TENDENCIES
+    vals = {k: float(tendencies.get(k, 0)) for k in dims}
+    avg = sum(vals.values()) / len(dims)
     ranked = sorted(vals.items(), key=lambda item: (-item[1], VALID_TENDENCIES.index(item[0])))
     standout = [k for k, v in ranked if v >= avg + 2.0][:2]
     return standout if standout else ["balanced"]
@@ -399,7 +412,7 @@ def _fetch_lmarena_track(track, *, timeout=20, page_size=100, max_rows=200, fetc
 
 
 def fetch_lmarena(timeout=20, fetcher=_http_get):
-    """Fetch the 5 compact LMArena tracks concurrently to feed reasoning, coding, and writing."""
+    """Fetch the 7 compact LMArena tracks concurrently to feed reasoning, coding, writing, and search."""
     tracks = {}
     errors = {}
     dates = []
@@ -589,13 +602,15 @@ def compile_benchmark_snapshot(epoch_data=None, lmarena_data=None, tbench_data=N
         if "coding" in lm_traits:
             lm_coding_by_slug[slug] = lm_traits["coding"]
 
-        # Converged Intelligence: objective Epoch ECI backbone (70%) + LMArena composite (30%);
-        # gracefully works with single or subset sources for newly launched models.
-        lm_composite = round(sum(lm_traits.values()) / len(lm_traits), 1) if lm_traits else None
+        # Converged Intelligence: objective Epoch ECI backbone (70%) + core LMArena composite (30%).
+        # Search Arena tracks feed the `search` tendency ONLY so search-only wrappers (absent from
+        # Epoch ECI and core LMArena reasoning/coding/writing) never fabricate high general intelligence.
+        core_lm_traits = {k: v for k, v in lm_traits.items() if k in CORE_TENDENCIES}
+        lm_composite = round(sum(core_lm_traits.values()) / len(core_lm_traits), 1) if core_lm_traits else None
         sources_used = []
         if eci:
             sources_used.append("epoch-eci")
-        if lm_composite is not None:
+        if lm_traits:
             sources_used.append("lmarena")
 
         if eci and lm_composite is not None:
@@ -608,8 +623,9 @@ def compile_benchmark_snapshot(epoch_data=None, lmarena_data=None, tbench_data=N
             continue
 
         measured_traits = set(lm_traits.keys())
-        has_partial = bool(measured_traits) and len(measured_traits) < len(VALID_TENDENCIES)
-        unmeasured_base = _clamp(intelligence - 5.0) if has_partial else intelligence
+        core_measured = set(core_lm_traits.keys())
+        has_partial_core = bool(core_measured) and len(core_measured) < len(CORE_TENDENCIES)
+        unmeasured_base = _clamp(intelligence - 5.0) if has_partial_core else intelligence
 
         if "reasoning" in lm_traits and eci:
             reasoning = _clamp(0.65 * lm_traits["reasoning"] + 0.35 * eci["norm"])
@@ -620,11 +636,21 @@ def compile_benchmark_snapshot(epoch_data=None, lmarena_data=None, tbench_data=N
 
         coding = _clamp(lm_traits["coding"]) if "coding" in lm_traits else _clamp(unmeasured_base)
         writing = _clamp(lm_traits["writing"]) if "writing" in lm_traits else _clamp(unmeasured_base)
+        # Search Arena covers a smaller subset of models; models absent from it never get a fake
+        # `search` inclination (partial-core models use unmeasured_base; full-core models use core mean).
+        if "search" in lm_traits:
+            search = _clamp(lm_traits["search"])
+        elif has_partial_core:
+            search = _clamp(unmeasured_base)
+        elif core_measured:
+            search = _clamp((reasoning + coding + writing) / 3.0)
+        else:
+            search = _clamp(intelligence)
 
-        tendencies = {"reasoning": reasoning, "coding": coding, "writing": writing}
+        tendencies = {"reasoning": reasoning, "coding": coding, "writing": writing, "search": search}
         grade = derive_grade(intelligence)
         max_complexity = derive_max_complexity(intelligence, grade)
-        inclination = derive_inclination(tendencies)
+        inclination = derive_inclination(tendencies, measured_traits=measured_traits)
 
         compiled[slug] = {
             "displayName": display_name or slug,
@@ -737,7 +763,12 @@ def _sanitize_cache(data):
         grade = rec.get("grade") if rec.get("grade") in ("S", "A", "B", "C") else derive_grade(intelligence)
         max_c = rec.get("maxComplexity") if rec.get("maxComplexity") in ("low", "medium", "high") else derive_max_complexity(intelligence, grade)
         raw_incl = rec.get("inclination")
-        incl = [str(x) for x in raw_incl if isinstance(x, str)] if isinstance(raw_incl, list) and raw_incl else derive_inclination(tend)
+        measured_list = [str(x) for x in rec.get("measuredTraits", []) if isinstance(x, str)] if isinstance(rec.get("measuredTraits"), list) else []
+        incl = (
+            [str(x) for x in raw_incl if isinstance(x, str)]
+            if isinstance(raw_incl, list) and raw_incl
+            else derive_inclination(tend, measured_traits=measured_list or None)
+        )
         clean_models[slug] = {
             "displayName": str(rec.get("displayName") or slug),
             "intelligence": intelligence,
@@ -745,7 +776,7 @@ def _sanitize_cache(data):
             "maxComplexity": max_c,
             "tendencies": tend,
             "inclination": incl,
-            "measuredTraits": [str(x) for x in rec.get("measuredTraits", []) if isinstance(x, str)] if isinstance(rec.get("measuredTraits"), list) else [],
+            "measuredTraits": measured_list,
             "sources": sources_list,
             "latestDate": str(rec.get("latestDate") or ""),
             "raw": raw_dict,
@@ -915,7 +946,9 @@ def lookup_benchmark(model, *, cache=None, channel=None, allow_stale=False, now=
             tend = dict(base_rec["tendencies"])
             tend["coding"] = pair_rec["coding"]
             merged["tendencies"] = tend
-            merged["inclination"] = derive_inclination(tend)
+            merged["inclination"] = derive_inclination(
+                tend, measured_traits=base_rec.get("measuredTraits") if "measuredTraits" in base_rec else None
+            )
             srcs = list(base_rec.get("sources") or [])
             if "terminal-bench" not in srcs:
                 srcs.append("terminal-bench")
@@ -982,6 +1015,10 @@ def refresh_benchmarks(*, source="all", timeout=20, write=True, fetcher=_http_ge
 
     snapshot = compile_benchmark_snapshot(epoch_data, lmarena_data, tbench_data)
     snapshot["fetchErrors"] = errors
+    if _sanitize_cache(snapshot) is None:
+        raise RuntimeError(
+            f"External benchmark refresh produced zero usable model or agent records (errors: {errors})"
+        )
 
     if write:
         target = cache_path()

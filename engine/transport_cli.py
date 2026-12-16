@@ -49,10 +49,63 @@ def error_kind(code, stdout, stderr=""):
     return None
 
 
-def native_command(kind, executable, target, readonly, prompt):
+WEB_RESEARCH_ROLES = frozenset({"researcher", "scout-global", "scout-cn"})
+_CODE_FILE_RE = re.compile(
+    r"(?:^|[\s`'\"(])[\w./-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|cs|rb|php|sh|ps1|json|ya?ml|toml|sql|css|html|md)\b",
+    re.I,
+)
+_CODE_FORENSICS_CN = (
+    "源码", "代码库", "单测", "测试失败", "报错", "堆栈", "重构", "脚本", "函数", "接口实现",
+)
+_CODE_FORENSICS_EN_RE = re.compile(
+    r"\b(?:unit\s+test|failing\s+test|pytest|unittest|stack\s*trace|traceback|exception|"
+    r"bug|diff|commit|git|repo|codebase|refactor|parser|function)\b",
+    re.I,
+)
+_OPEN_WEB_CN = (
+    "联网", "全网", "上网", "搜索", "查一下", "调研", "竞品", "市场", "财报", "研报", "行业",
+    "舆情", "情报", "原文链接", "官网", "最新动态", "价格",
+)
+_OPEN_WEB_EN_RE = re.compile(
+    r"\b(?:web\s+search|online|latest\s+news|earnings|financial\s+report|market\s+research|"
+    r"competitor|benchmark|source\s+url|citation)\b",
+    re.I,
+)
+
+
+def _infer_investigate_role(prompt, default_role):
+    text = str(prompt or "").strip()
+    if not text:
+        return default_role
+    low = text.casefold()
+    has_web = any(tok in low for tok in _OPEN_WEB_CN) or bool(_OPEN_WEB_EN_RE.search(text))
+    has_code = (
+        bool(_CODE_FILE_RE.search(text))
+        or any(tok in low for tok in _CODE_FORENSICS_CN)
+        or bool(_CODE_FORENSICS_EN_RE.search(text))
+    )
+    if has_web and not has_code:
+        return "researcher"
+    return default_role
+
+
+def _attach_web_tool_fields(target, role_spec, channel_label, prof):
+    from .planner import web_tool_disclosure
+    wt = prof.get("webTool", "unknown")
+    target["webTool"] = wt
+    wt_limited, wt_disc = web_tool_disclosure(role_spec, channel_label, wt)
+    if wt_limited:
+        target["webToolLimited"] = True
+    if wt_disc:
+        target["webToolDisclosure"] = wt_disc
+    return target
+
+
+def native_command(kind, executable, target, readonly, prompt, role=None):
     model = target.get("model") if kind == "claude" else target["model"]
     check_policy(load_registry(), kind, target.get("cliId", kind), model)
     opts = target.get("options", {})
+    web_role = role in WEB_RESEARCH_ROLES
     if kind == "claude":
         args = [executable, "-p", "--output-format", "json"]
         if model:
@@ -60,10 +113,13 @@ def native_command(kind, executable, target, readonly, prompt):
         if opts.get("effort"):
             args.extend(["--effort", opts["effort"]])
         if readonly:
-            args.extend(["--tools", ""])
+            # Web-research roles explicitly allow read-only file + native WebSearch/WebFetch tools;
+            # non-research review/advise stays strictly toolless for zero side effects.
+            args.extend(["--tools", "Read,Grep,Glob,WebSearch,WebFetch" if web_role else ""])
         return args, prompt
     if kind == "codex":
-        args = [executable, "exec", "-s", "read-only" if readonly else "workspace-write", "-m", model,
+        args = [executable, *(["--search"] if web_role else []),
+                "exec", "-s", "read-only" if readonly else "workspace-write", "-m", model,
                 "--skip-git-repo-check"]
         if opts.get("reasoningEffort"):
             args.extend(["-c", "model_reasoning_effort=" + json.dumps(opts["reasoningEffort"])])
@@ -100,7 +156,7 @@ def execute(row, executable, target, folder, prompt, readonly, job):
                        write_paths=job.get("owned", []), profile=job.get("profile"))
     if job.get("sessionId"):
         raise ValueError("Session continuation requires ACP")
-    argv, stdin = native_command(kind, executable, target, readonly, prompt)
+    argv, stdin = native_command(kind, executable, target, readonly, prompt, role=job.get("role"))
     attachment = None
     try:
         # Windows batch shims reparse argv in cmd.exe. Keep all prompt text
@@ -204,6 +260,10 @@ def _enforce_explicit_capability_gate(registry, role, *, provider, driver, cli_i
         metrics=metrics,
     )
     unit = {**prof, "model": model, "provider": provider, "transport": "cli"}
+    if spec.get("requiresWebTool") and prof.get("webTool") == "disabled":
+        raise PolicyError(
+            f"{model} 当前通道已禁用联网检索工具（webTool=disabled），物理工具缺失不可通过 --force 绕过"
+        )
     gate_ok, gate_reason = passes_niche_gate(registry, role, unit, local_config=local_cfg)
     if not gate_ok and not allow_below_floor:
         raise PolicyError(
@@ -255,6 +315,7 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
                       "capabilityScore": prof.get("effectiveIntelligence"),
                       "inclination": prof.get("inclination"),
                       "options": matched.get("lightOptions", options) if use_light else options}
+            _attach_web_tool_fields(target, spec, cli, prof)
             if not gate_ok:
                 target["belowCapabilityFloor"] = True
                 target["forcedBelowFloor"] = True
@@ -288,6 +349,7 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
                 "capabilityScore": prof.get("effectiveIntelligence"),
                 "inclination": prof.get("inclination"),
             }
+            _attach_web_tool_fields(target, registry["roles"][role], cli, prof)
             if matched.get("sameBrainFallback"):
                 target["disclosure"] = registry["roles"][role]["sameBrainDisclosure"]
             if not gate_ok:
@@ -382,6 +444,7 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
                 "capabilityScore": prof.get("effectiveIntelligence"),
                 "inclination": prof.get("inclination"),
             }
+            _attach_web_tool_fields(target, registry["roles"][role], cid, prof)
             if c.get("sameBrainFallback"):
                 target["disclosure"] = registry["roles"][role].get("sameBrainDisclosure", "异源独立性下降")
             if not gate_ok:
@@ -400,6 +463,10 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
             continue
         if (not cli or c["cliId"] == cli) and (not model or model == c["model"]):
             _check_acp_advisor_registration(registry, catalog, role, c["cliId"], c["model"])
+            if registry["roles"][role].get("requiresWebTool") and c.get("webTool") == "disabled":
+                raise PolicyError(
+                    f"{c['model']} 当前通道已禁用联网检索工具（webTool=disabled），物理工具缺失不可通过 --force 绕过"
+                )
             if c.get("belowCapabilityFloor") and not allow_below and not c.get("forcedBelowFloor"):
                 raise PolicyError(
                     f"{c.get('capabilityWarning') or (c['cliId'] + '/' + c['model'] + ' 未达到 ' + role + ' 复杂度门禁')} "
@@ -412,7 +479,12 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
 
 def prepare(job, registry, cards):
     card = cards[job["mode"]]
-    role = job.get("role") or card["default_role"]
+    if job.get("role"):
+        role = job["role"]
+    elif job["mode"] == "investigate":
+        role = _infer_investigate_role(job.get("prompt", ""), card["default_role"])
+    else:
+        role = card["default_role"]
     access = registry["roles"][role]["access"]
     if card["access"] == "write" and access != "write":
         raise PolicyError("Read-only role cannot run writable mode")
@@ -624,6 +696,7 @@ def dispatch(job, registry, discovered, allowed, *, slot_allocator=None):
             for key in (
                 "adaptiveDemoted", "substituted", "nicheSource", "substituteNote", "quotaStatus",
                 "capabilityGrade", "capabilityScore", "belowCapabilityFloor", "forcedBelowFloor", "capabilityWarning",
+                "webTool", "webToolLimited", "webToolDisclosure",
             ):
                 if target.get(key):
                     result[key] = target[key]

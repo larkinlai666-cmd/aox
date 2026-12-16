@@ -1,6 +1,6 @@
 {
   "schema": "aox-registry/4",
-  "version": "4.4.0",
+  "version": "0.5.0",
   "capabilityBaselineDate": "2026-12-16",
   "benchmarkBaselineSources": ["epoch-eci", "lmarena", "terminal-bench"],
   "benchmarkAliases": {
@@ -11,6 +11,92 @@
     "claudeagent": "claude",
     "cursor-grok": "cursor",
     "kimi-code": "kimi"
+  },
+  "channelCapabilities": {
+    "antigravity": {
+      "nativeBrains": ["gemini"],
+      "proxyShell": true,
+      "webTool": "native_deep",
+      "strengths": ["reasoning", "planning", "writing", "search", "web-deep"]
+    },
+    "gemini": {
+      "nativeBrains": ["gemini"],
+      "proxyShell": false,
+      "webTool": "native_deep",
+      "strengths": ["reasoning", "planning", "fast", "search", "web-deep"]
+    },
+    "claude": {
+      "nativeBrains": ["claude"],
+      "proxyShell": false,
+      "webTool": "native_deep",
+      "strengths": ["reasoning", "architecture", "coding", "review", "writing", "search", "web-deep"]
+    },
+    "grok": {
+      "nativeBrains": ["grok"],
+      "proxyShell": false,
+      "webTool": "native_deep",
+      "strengths": ["search", "social", "web-deep", "redteam", "review"]
+    },
+    "kimi": {
+      "nativeBrains": ["kimi"],
+      "proxyShell": false,
+      "webTool": "native_deep",
+      "strengths": ["search", "cn", "web-deep", "coding"]
+    },
+    "codex": {
+      "nativeBrains": ["openai"],
+      "proxyShell": false,
+      "webTool": "limited",
+      "strengths": ["coding", "deep", "review"]
+    },
+    "cursor": {
+      "nativeBrains": [],
+      "proxyShell": true,
+      "webTool": "limited",
+      "strengths": ["coding"]
+    },
+    "opencode": {
+      "nativeBrains": [],
+      "proxyShell": true,
+      "webTool": "limited",
+      "strengths": ["coding", "reasoning", "web-deep"]
+    },
+    "dsh": {
+      "nativeBrains": ["deepseek"],
+      "proxyShell": true,
+      "webTool": "unknown",
+      "strengths": ["coding", "reasoning", "cn"]
+    },
+    "deepseek": {
+      "nativeBrains": ["deepseek"],
+      "proxyShell": false,
+      "webTool": "unknown",
+      "strengths": ["reasoning", "coding", "cn"]
+    },
+    "qwen": {
+      "nativeBrains": ["qwen"],
+      "proxyShell": false,
+      "webTool": "unknown",
+      "strengths": ["coding", "cn", "fast"]
+    },
+    "codebuddy": {
+      "nativeBrains": [],
+      "proxyShell": true,
+      "webTool": "unknown",
+      "strengths": ["coding", "reasoning"]
+    },
+    "hermes": {
+      "nativeBrains": [],
+      "proxyShell": true,
+      "webTool": "unknown",
+      "strengths": ["coding", "reasoning"]
+    },
+    "pi": {
+      "nativeBrains": [],
+      "proxyShell": true,
+      "webTool": "unknown",
+      "strengths": ["coding", "reasoning"]
+    }
   },
   "capabilityGates": {
     "high": {
@@ -46,7 +132,8 @@
       "tendencies": {
         "reasoning": 63.0,
         "coding": 66.0,
-        "writing": 64.0
+        "writing": 64.0,
+        "search": 64.0
       },
       "strengths": ["fast", "reading"]
     },
@@ -60,7 +147,8 @@
       "tendencies": {
         "reasoning": 66.0,
         "coding": 68.0,
-        "writing": 70.0
+        "writing": 70.0,
+        "search": 68.0
       },
       "strengths": ["fast", "reading"]
     },
@@ -74,7 +162,8 @@
       "tendencies": {
         "reasoning": 87.8,
         "coding": 92.8,
-        "writing": 92.9
+        "writing": 92.9,
+        "search": 91.9
       },
       "strengths": ["reasoning", "architecture", "review", "coding", "deep", "writing", "planning"]
     },
@@ -88,7 +177,8 @@
       "tendencies": {
         "reasoning": 93.6,
         "coding": 96.0,
-        "writing": 97.5
+        "writing": 97.5,
+        "search": 88.6
       },
       "strengths": ["reasoning", "architecture", "review", "coding", "deep", "writing", "planning"]
     },
@@ -102,7 +192,8 @@
       "tendencies": {
         "reasoning": 85.1,
         "coding": 89.4,
-        "writing": 82.6
+        "writing": 82.6,
+        "search": 88.8
       },
       "strengths": ["coding", "writing", "planning", "review"]
     },
@@ -116,7 +207,8 @@
       "tendencies": {
         "reasoning": 66.0,
         "coding": 68.0,
-        "writing": 70.0
+        "writing": 70.0,
+        "search": 68.0
       },
       "strengths": ["fast", "reading"]
     },
@@ -130,7 +222,8 @@
       "tendencies": {
         "reasoning": 97.7,
         "coding": 94.3,
-        "writing": 95.0
+        "writing": 95.0,
+        "search": 97.3
       },
       "strengths": ["reasoning", "planning", "fullstack", "writing", "architecture", "review"]
     },
@@ -144,7 +237,8 @@
       "tendencies": {
         "reasoning": 96.8,
         "coding": 94.4,
-        "writing": 97.8
+        "writing": 97.8,
+        "search": 95.2
       },
       "strengths": ["reasoning", "planning", "writing", "coding", "architecture", "review"]
     },
@@ -158,7 +252,8 @@
       "tendencies": {
         "reasoning": 90.5,
         "coding": 88.3,
-        "writing": 92.5
+        "writing": 92.5,
+        "search": 90.8
       },
       "strengths": ["reasoning", "planning", "writing", "coding"]
     },
@@ -172,7 +267,8 @@
       "tendencies": {
         "reasoning": 76.0,
         "coding": 72.0,
-        "writing": 76.0
+        "writing": 76.0,
+        "search": 76.0
       },
       "strengths": ["planning", "fullstack"]
     },
@@ -186,7 +282,8 @@
       "tendencies": {
         "reasoning": 88.0,
         "coding": 86.0,
-        "writing": 88.0
+        "writing": 88.0,
+        "search": 87.7
       },
       "strengths": ["reasoning", "planning", "writing", "fullstack", "architecture"]
     },
@@ -200,7 +297,8 @@
       "tendencies": {
         "reasoning": 66.0,
         "coding": 68.0,
-        "writing": 70.0
+        "writing": 70.0,
+        "search": 68.0
       },
       "strengths": ["fast", "reading"]
     },
@@ -214,7 +312,8 @@
       "tendencies": {
         "reasoning": 93.6,
         "coding": 98.6,
-        "writing": 93.6
+        "writing": 93.6,
+        "search": 98.6
       },
       "strengths": ["coding", "deep", "reasoning", "architecture", "review", "fullstack"]
     },
@@ -228,7 +327,8 @@
       "tendencies": {
         "reasoning": 82.0,
         "coding": 89.0,
-        "writing": 75.0
+        "writing": 75.0,
+        "search": 85.0
       },
       "strengths": ["coding", "deep", "reasoning", "architecture", "review", "fullstack"]
     },
@@ -242,7 +342,8 @@
       "tendencies": {
         "reasoning": 79.8,
         "coding": 84.9,
-        "writing": 68.8
+        "writing": 68.8,
+        "search": 87.1
       },
       "strengths": ["coding", "review", "fast"]
     },
@@ -256,7 +357,8 @@
       "tendencies": {
         "reasoning": 75.9,
         "coding": 82.7,
-        "writing": 66.2
+        "writing": 66.2,
+        "search": 82.8
       },
       "strengths": ["coding", "fast", "review", "reading"]
     },
@@ -270,7 +372,8 @@
       "tendencies": {
         "reasoning": 67.9,
         "coding": 74.9,
-        "writing": 59.7
+        "writing": 59.7,
+        "search": 80.4
       },
       "strengths": ["fast", "reading", "coding"]
     },
@@ -284,9 +387,10 @@
       "tendencies": {
         "reasoning": 68.8,
         "coding": 76.5,
-        "writing": 64.6
+        "writing": 64.6,
+        "search": 74.1
       },
-      "strengths": ["search", "redteam", "review", "coding"]
+      "strengths": ["search", "social", "redteam", "review", "coding"]
     },
     {
       "match": "grok-",
@@ -298,9 +402,10 @@
       "tendencies": {
         "reasoning": 74.9,
         "coding": 78.5,
-        "writing": 74.5
+        "writing": 74.5,
+        "search": 87.0
       },
-      "strengths": ["search", "redteam", "review", "fast"]
+      "strengths": ["search", "social", "redteam", "review", "fast"]
     },
     {
       "match": "k3\\.1-pro-highspeed|highspeed",
@@ -312,7 +417,8 @@
       "tendencies": {
         "reasoning": 76.0,
         "coding": 80.0,
-        "writing": 75.0
+        "writing": 75.0,
+        "search": 78.0
       },
       "strengths": ["search", "cn", "fast", "coding"]
     },
@@ -326,7 +432,8 @@
       "tendencies": {
         "reasoning": 79.8,
         "coding": 83.2,
-        "writing": 76.4
+        "writing": 76.4,
+        "search": 82.0
       },
       "strengths": ["search", "cn", "coding", "reasoning", "review", "writing"]
     },
@@ -340,7 +447,8 @@
       "tendencies": {
         "reasoning": 82.7,
         "coding": 82.9,
-        "writing": 80.1
+        "writing": 80.1,
+        "search": 80.4
       },
       "strengths": ["search", "cn", "coding", "fast", "reading"]
     },
@@ -354,7 +462,8 @@
       "tendencies": {
         "reasoning": 80.9,
         "coding": 82.4,
-        "writing": 76.5
+        "writing": 76.5,
+        "search": 80.1
       },
       "strengths": ["reasoning", "coding", "cn", "fast"]
     },
@@ -368,7 +477,8 @@
       "tendencies": {
         "reasoning": 78.0,
         "coding": 80.0,
-        "writing": 74.0
+        "writing": 74.0,
+        "search": 78.0
       },
       "strengths": ["reasoning", "coding", "cn", "review"]
     },
@@ -382,7 +492,8 @@
       "tendencies": {
         "reasoning": 81.6,
         "coding": 86.7,
-        "writing": 78.1
+        "writing": 78.1,
+        "search": 83.1
       },
       "strengths": ["coding", "cn", "reasoning"]
     },
@@ -396,7 +507,8 @@
       "tendencies": {
         "reasoning": 64.0,
         "coding": 68.0,
-        "writing": 64.0
+        "writing": 64.0,
+        "search": 66.0
       },
       "strengths": ["fast", "cn", "reading"]
     },
@@ -410,7 +522,8 @@
       "tendencies": {
         "reasoning": 75.0,
         "coding": 78.0,
-        "writing": 74.0
+        "writing": 74.0,
+        "search": 76.0
       },
       "strengths": ["coding", "cn", "fast", "reading"]
     },
@@ -424,7 +537,8 @@
       "tendencies": {
         "reasoning": 70.0,
         "coding": 78.0,
-        "writing": 68.0
+        "writing": 68.0,
+        "search": 70.0
       },
       "strengths": ["coding", "fast"]
     },
@@ -438,7 +552,8 @@
       "tendencies": {
         "reasoning": 40.0,
         "coding": 40.0,
-        "writing": 40.0
+        "writing": 40.0,
+        "search": 40.0
       },
       "strengths": []
     }
@@ -876,13 +991,81 @@
       "capabilityTags": ["local", "zero-token", "batch"],
       "candidates": []
     },
+    "researcher": {
+      "title": "高复杂全网深度调研、财报/研报取证与多源综合",
+      "access": "read",
+      "complexity": "high",
+      "primaryTrait": "search",
+      "requiresWebTool": true,
+      "preferHeterogeneous": false,
+      "capabilityTags": ["search", "web-deep", "reasoning"],
+      "candidates": [
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-neon",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY Gemini 4 Neon（Google Search 原生深研）"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-carbon",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY Gemini 4 Carbon（高并发深研）"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-hydrogen",
+          "options": {
+            "thought_level": "high"
+          },
+          "label": "AGY Gemini 4 Hydrogen"
+        },
+        {
+          "provider": "claudeAgent",
+          "cliId": "claude",
+          "model": "claude-opus-5-5",
+          "options": {
+            "effort": "high"
+          },
+          "lightOptions": {
+            "effort": "medium"
+          },
+          "label": "Claude Opus 5.5"
+        },
+        {
+          "provider": "codex",
+          "cliId": "codex",
+          "model": "gpt-6.3-astra",
+          "options": {
+            "reasoningEffort": "high"
+          },
+          "lightOptions": {
+            "reasoningEffort": "medium"
+          },
+          "label": "Codex 6.3 Astra（兜底深研）"
+        }
+      ]
+    },
     "scout-global": {
-      "title": "海外前沿情报、社媒与毒舌红队",
+      "title": "海外前沿情报、实时社媒与毒舌红队",
       "access": "read",
       "complexity": "medium",
-      "primaryTrait": "reasoning",
+      "primaryTrait": "search",
       "fallbackToCoordinatorSearch": true,
-      "capabilityTags": ["search", "redteam"],
+      "capabilityTags": ["search", "social", "redteam"],
       "candidates": [
         {
           "provider": "grok",
@@ -920,7 +1103,7 @@
       "title": "国内中文社区与国产生态一手检索",
       "access": "read",
       "complexity": "medium",
-      "primaryTrait": "reasoning",
+      "primaryTrait": "search",
       "maxRetries": 0,
       "fallbackToCoordinatorSearch": true,
       "capabilityTags": ["search", "cn"],

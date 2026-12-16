@@ -145,8 +145,10 @@ def parser():
     rset.add_argument("--intelligence", type=float, help="Intelligence score 0-100 anchored to current frontier")
     rset.add_argument("--grade", choices=local_config.VALID_GRADES)
     rset.add_argument("--max-complexity", dest="max_complexity", choices=local_config.VALID_COMPLEXITIES)
-    rset.add_argument("--tendencies", "--scores", dest="tendencies",
-                      help="Comma-separated trait=score pairs (reasoning, coding, writing), e.g. reasoning=95,coding=98")
+    rset.add_argument("--tendencies", dest="tendencies",
+                      help="Comma-separated trait=score pairs (reasoning, coding, writing, search), e.g. reasoning=95,coding=98,search=94")
+    rset.add_argument("--scores", dest="legacy_scores",
+                      help="Legacy v4.2 alias accepting architecture/research/speed alongside modern traits")
     rset.add_argument("--reason", default="")
     rclr = rate.add_parser("clear")
     rclr.add_argument("target")
@@ -309,21 +311,26 @@ def _handle_config(args, reg):
 
     if section == "rate":
         if args.action == "set":
-            parsed_tendencies = None
-            if args.tendencies:
-                parsed_tendencies = {}
-                for part in args.tendencies.split(","):
+            def _parse_pairs(raw_str):
+                if not raw_str:
+                    return None
+                parsed = {}
+                for part in raw_str.split(","):
                     part = part.strip()
                     if not part:
                         continue
                     dim, sep, val = part.partition("=")
                     if not sep or not dim.strip() or not val.strip():
                         raise ValueError(f"Expected trait=score pair, got {part!r}")
-                    parsed_tendencies[dim.strip()] = float(val.strip())
+                    parsed[dim.strip()] = float(val.strip())
+                return parsed
+
+            parsed_tendencies = _parse_pairs(args.tendencies)
+            parsed_scores = _parse_pairs(args.legacy_scores)
             key, entry, cfg = local_config.set_model_rating(
                 args.target, intelligence=args.intelligence, grade=args.grade,
                 max_complexity=args.max_complexity, tendencies=parsed_tendencies,
-                reason=args.reason, registry=reg,
+                scores=parsed_scores, reason=args.reason, registry=reg,
             )
             return {"configPath": str(local_config.config_path()), "target": key, "rating": entry, "localConfig": cfg}
         removed, cfg = local_config.clear_model_rating(args.target, registry=reg)

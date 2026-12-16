@@ -852,7 +852,7 @@ class TestModelCapabilityAssessmentAndGates(HostCliFixture):
 
         # M2: model with intelligence=86 but all tendencies=75 (<80 minTrait) qualifies for 0 high niches -> NOT dual-hetero
         self.cli("config", "rate", "set", "acme/mid75", "--intelligence", "86",
-                 "--tendencies", "reasoning=75,coding=75,writing=75")
+                 "--tendencies", "reasoning=75,coding=75,writing=75,search=75")
         m2_caps = {
             "inheritedProviderInstanceId": "antigravity",
             "inheritedModel": "gemini-4-neon",
@@ -1074,6 +1074,20 @@ class TestExternalBenchmarks(HostCliFixture):
                     {"row": {"model_name": "Gemini 4 Neon (High)", "rating": 1555.0, "rank": 2, "leaderboard_publish_date": "2026-12-14"}},
                     {"row": {"model_name": "Claude Opus 5.5 (High)", "rating": 1542.0, "rank": 3, "leaderboard_publish_date": "2026-12-14"}},
                 ]})
+            if "config=search_factuality" in url:
+                return json.dumps({"num_rows_total": 4, "rows": [
+                    {"row": {"model_name": "Amazon-Web-Search-Agent", "rating": 1260.0, "rank": 1, "leaderboard_publish_date": "2026-11-19"}},
+                    {"row": {"model_name": "Gemini 4 Neon (Grounding)", "rating": 1255.0, "rank": 2, "leaderboard_publish_date": "2026-11-19"}},
+                    {"row": {"model_name": "Grok 4.7", "rating": 1245.0, "rank": 3, "leaderboard_publish_date": "2026-11-19"}},
+                    {"row": {"model_name": "Claude Opus 5.5 (Medium)", "rating": 1210.0, "rank": 4, "leaderboard_publish_date": "2026-11-19"}},
+                ]})
+            if "config=search&" in url:
+                return json.dumps({"num_rows_total": 4, "rows": [
+                    {"row": {"model_name": "Amazon-Web-Search-Agent", "rating": 1265.0, "rank": 1, "leaderboard_publish_date": "2026-11-19"}},
+                    {"row": {"model_name": "Gemini 4 Neon (Grounding)", "rating": 1258.0, "rank": 2, "leaderboard_publish_date": "2026-11-19"}},
+                    {"row": {"model_name": "Grok 4.7", "rating": 1248.0, "rank": 3, "leaderboard_publish_date": "2026-11-19"}},
+                    {"row": {"model_name": "Claude Opus 5.5 (Medium)", "rating": 1215.0, "rank": 4, "leaderboard_publish_date": "2026-11-19"}},
+                ]})
             raise RuntimeError(f"Unexpected URL: {url}")
 
         return fake_fetch
@@ -1244,7 +1258,7 @@ class TestExternalBenchmarks(HostCliFixture):
         stale_snap["fetchedAt"] = 1000
         stale_snap["models"]["gpt-6.3-astra"] = {
             "displayName": "Stale Astra", "intelligence": 23.0, "grade": "C", "maxComplexity": "low",
-            "tendencies": {"reasoning": 23.0, "coding": 23.0, "writing": 23.0}, "inclination": ["balanced"],
+            "tendencies": {"reasoning": 23.0, "coding": 23.0, "writing": 23.0, "search": 23.0}, "inclination": ["balanced"],
             "sources": ["epoch-eci"], "latestDate": "2020-01-01", "raw": {"epochEci": 50.0},
         }
         benchmarks.cache_path().write_text(json.dumps(stale_snap), encoding="utf-8")
@@ -1349,7 +1363,7 @@ class TestExternalBenchmarks(HostCliFixture):
         frac = {
             "schema": benchmarks.SCHEMA, "fetchedAt": 1000, "ttlDays": 0.5, "sources": {},
             "models": {"grok-4.7": {"displayName": "Grok 4.7", "intelligence": 50.0, "grade": "C",
-                                    "maxComplexity": "low", "tendencies": {"reasoning": 50.0, "coding": 50.0, "writing": 50.0},
+                                    "maxComplexity": "low", "tendencies": {"reasoning": 50.0, "coding": 50.0, "writing": 50.0, "search": 50.0},
                                     "inclination": ["balanced"], "sources": ["epoch-eci"]}},
         }
         self.assertTrue(benchmarks.benchmark_cache_status(frac, now=1000 + 2 * 86400)["stale"])
@@ -1616,7 +1630,7 @@ class TestV440ConcurrencyAgentsAndDesktopHosts(HostCliFixture):
             "models": {
                 "deepseek-v4.1-flash": {
                     "displayName": "DeepSeek V4.1 Flash", "intelligence": 80.1, "grade": "B",
-                    "maxComplexity": "medium", "tendencies": {"reasoning": 80.9, "coding": 82.4, "writing": 76.5},
+                    "maxComplexity": "medium", "tendencies": {"reasoning": 80.9, "coding": 82.4, "writing": 76.5, "search": 80.1},
                     "inclination": ["coding"], "sources": ["epoch-eci", "lmarena"],
                 },
             },
@@ -1885,7 +1899,7 @@ class TestV440ConcurrencyAgentsAndDesktopHosts(HostCliFixture):
             "models": {
                 "deepseek-v4.1-flash": {
                     "displayName": "DeepSeek V4.1 Flash", "intelligence": 80.1, "grade": "B",
-                    "maxComplexity": "medium", "tendencies": {"reasoning": 80.9, "coding": 82.4, "writing": 76.5},
+                    "maxComplexity": "medium", "tendencies": {"reasoning": 80.9, "coding": 82.4, "writing": 76.5, "search": 80.1},
                     "inclination": ["coding"], "sources": ["epoch-eci", "lmarena"],
                 },
             },
@@ -1977,4 +1991,454 @@ class TestV440ConcurrencyAgentsAndDesktopHosts(HostCliFixture):
             res_loc = transport_cli.run_plan(jobs_loc)
         self.assertEqual(res_loc["exitCode"], 0)
         self.assertEqual(loc_peak[0], 1)
+
+
+class TestV450SearchTendencyAndResearcherRouting(HostCliFixture):
+    def test_search_arena_fourth_tendency_grounding_slug_and_wrapper_isolation(self):
+        # 1. `(Grounding)` suffix cleanly joins base Gemini slug; search-only wrapper NEVER fabricates S/high model
+        self.assertEqual(benchmarks.canonical_model_slug("Gemini 3.1 Pro (Grounding)"), "gemini-3.1-pro")
+        self.assertEqual(benchmarks.canonical_model_slug("Gemini 4 Neon (Grounding)"), "gemini-4-neon")
+        snap = benchmarks.refresh_benchmarks(write=True, fetcher=TestExternalBenchmarks._mock_fetcher(self))
+        self.assertEqual(snap["schema"], "aox-benchmarks/3")
+        self.assertIn("search", snap["sources"]["lmarena"]["tracks"])
+        self.assertIn("search_factuality", snap["sources"]["lmarena"]["tracks"])
+        # Search-only wrapper `Amazon-Web-Search-Agent` (no Epoch ECI, no core LMArena) MUST NOT appear in models
+        self.assertNotIn("amazon-web-search-agent", snap["models"])
+
+        # 2. Gemini 4 Neon & Grok 4.7 receive real `search` tendency scores; Grok 4.7 surfaces `search` inclination
+        _, neon = benchmarks.lookup_benchmark("gemini-4-neon", cache=snap)
+        _, grok = benchmarks.lookup_benchmark("grok-4.7", cache=snap)
+        _, opus = benchmarks.lookup_benchmark("claude-opus-5.5", cache=snap)
+        self.assertIn("search", neon["measuredTraits"])
+        self.assertGreater(neon["tendencies"]["search"], opus["tendencies"]["search"])
+        self.assertIn("search", grok["measuredTraits"])
+        self.assertIn("search", grok["inclination"])
+        # Pure-model `search` inclination NEVER auto-injects shell `"search"` strength onto Codex CLI
+        prof_codex_grok_like = planner.profile_model(
+            self.reg, model="grok-4.7", provider="codex", driver="codex", cli_id="codex", benchmark_cache=snap
+        )
+        # Note: grok-4.7 profile itself carries search/social; test a pure-model without profile search on codex:
+        prof_codex_opus = planner.profile_model(
+            self.reg, model="claude-opus-5-5", provider="codex", driver="codex", cli_id="codex", benchmark_cache=snap
+        )
+        self.assertNotIn("search", prof_codex_opus["strengths"])
+        self.assertNotIn("web-deep", prof_codex_opus["strengths"])
+
+        # 3. Old schema v2 cache (3 tendencies, missing `search`) is cleanly rejected by _sanitize_cache
+        old_v2 = {
+            "schema": "aox-benchmarks/2", "fetchedAt": int(time.time()), "ttlDays": 7, "sources": {},
+            "models": {"gemini-4-neon": {"displayName": "Neon", "intelligence": 97.3, "grade": "S",
+                                         "maxComplexity": "high", "tendencies": {"reasoning": 97.7, "coding": 94.3, "writing": 95.0}}},
+        }
+        self.assertIsNone(benchmarks._sanitize_cache(old_v2))
+
+        # 4. Legacy v4.2 `scores={"research": 92}` migrates to `tendencies={"search": 92}` and CLI accepts search=
+        migrated = local_config._sanitize_legacy_rating_entry({"scores": {"architecture": 95, "research": 92, "speed": 50}})
+        self.assertEqual(migrated["tendencies"], {"reasoning": 95, "search": 92})
+        self.cli("config", "rate", "set", "acme/scout-x", "--intelligence", "90", "--tendencies", "search=96")
+        px = planner.profile_model(
+            self.reg, model="scout-x", provider="acme", local_config=local_config.read_local_config(), benchmark_cache=None
+        )
+        self.assertEqual(px["tendencies"]["search"], 96.0)
+        self.cli("bench", "clear")
+
+    def test_antigravity_researcher_wins_no_cursor_pollution_and_research_workflow(self):
+        # Exact real-world T3 fleet where Antigravity Neon is coordinator alongside Codex, Cursor (Grok + proxied Neon), Kimi
+        t3_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+                 "models": [{"id": "gpt-6.3-astra", "favorite": True}, {"id": "gpt-6.2-sol"}, {"id": "gpt-6.1-terra"}]},
+                {"providerInstanceId": "cursor", "driverKind": "cursor", "canRunChildTask": True,
+                 "models": [{"id": "default"}, {"id": "grok-4.7", "favorite": True}, {"id": "gemini-4-neon"}]},
+                {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+                 "models": [{"id": "gemini-4-neon", "favorite": True}, {"id": "gemini-4-carbon"}, {"id": "gemini-4-hydrogen"},
+                            {"id": "claude-opus-5-5"}, {"id": "claude-sonnet-5-5"}]},
+                {"providerInstanceId": "kimi-code", "driverKind": "acpRegistry", "canRunChildTask": True,
+                 "models": [{"id": "kimi-code/k3.1-pro"}, {"id": "kimi-code/k3"}]},
+            ],
+        }
+
+        plan = planner.plan_collaboration(self.reg, caps=t3_caps, local_models=[], task_type="research")
+        nm = plan["nicheMap"]
+        # 1. `researcher` picks native `antigravity/gemini-4-neon` (NOT cursor/gemini-4-neon and NOT codex!)
+        self.assertEqual(nm["researcher"]["providerInstanceId"], "antigravity")
+        self.assertEqual(nm["researcher"]["model"], "gemini-4-neon")
+        self.assertEqual(nm["researcher"]["capabilityGrade"], "S")
+        self.assertFalse(nm["researcher"].get("belowCapabilityFloor", False))
+        # 2. `scout-global` picks Grok (cursor/grok-4.7, NOT cursor/gemini-4-neon!)
+        self.assertEqual(nm["scout-global"]["providerInstanceId"], "cursor")
+        self.assertEqual(nm["scout-global"]["model"], "grok-4.7")
+        # 3. `scout-cn` picks Kimi
+        self.assertEqual(nm["scout-cn"]["providerInstanceId"], "kimi-code")
+        self.assertEqual(nm["scout-cn"]["model"], "kimi-code/k3.1-pro")
+        # 4. `advisor` & `reviewer-eng` STILL remain heterogeneous Codex Astra!
+        self.assertEqual(nm["advisor"]["providerInstanceId"], "codex")
+        self.assertEqual(nm["reviewer-eng"]["providerInstanceId"], "codex")
+        # 5. `research` workflow leads with non-optional `researcher` (antigravity/gemini-4-neon, supportsFanOut=True),
+        #    while `builder-fast` (Codex) is strictly optional for code/script forensics ONLY!
+        wf = plan["strategy"]["recommendedWorkflow"]
+        self.assertEqual(wf[0]["role"], "researcher")
+        self.assertEqual(wf[0]["assigned"], "antigravity/gemini-4-neon")
+        self.assertFalse(wf[0]["optional"])
+        self.assertTrue(wf[0]["supportsFanOut"])
+        by_role = {s["role"]: s for s in wf}
+        self.assertTrue(by_role["builder-fast"]["optional"])
+        self.assertTrue(by_role["scout-global"]["optional"])
+        self.assertTrue(by_role["scout-cn"]["optional"])
+
+        # 6. Verify cursor/gemini-4-neon NEVER inherits shell "search" or "web-deep" (both online & offline snapshot!)
+        fleet = planner.collect_fleet(self.reg, caps=t3_caps, local_models=[], benchmark_cache=None)
+        by_key = {a["key"]: a for a in fleet["activeAgents"]}
+        self.assertIn("search", by_key["antigravity/gemini-4-neon"]["strengths"])
+        self.assertIn("web-deep", by_key["antigravity/gemini-4-neon"]["strengths"])
+        self.assertNotIn("search", by_key["cursor/gemini-4-neon"]["strengths"])
+        self.assertNotIn("web-deep", by_key["cursor/gemini-4-neon"]["strengths"])
+
+        # 7. When Grok is absent, `scout-global` cleanly falls back to `antigravity/gemini-4-neon` (NOT codex!)
+        no_grok_caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"providerInstanceId": "codex", "driverKind": "codex", "models": ["gpt-6.3-astra", "gpt-6.2-sol"]},
+                {"providerInstanceId": "antigravity", "driverKind": "antigravity", "models": ["gemini-4-neon", "gemini-4-carbon"]},
+            ],
+        }
+        plan_ng = planner.plan_collaboration(self.reg, caps=no_grok_caps, local_models=[], task_type="research")
+        self.assertEqual(plan_ng["nicheMap"]["researcher"]["providerInstanceId"], "antigravity")
+        self.assertEqual(plan_ng["nicheMap"]["scout-global"]["providerInstanceId"], "antigravity")
+        self.assertEqual(plan_ng["strategy"]["recommendedWorkflow"][0]["role"], "researcher")
+
+        # 8. When Codex-only (no Antigravity/Grok/Kimi), `researcher` seamlessly falls back to Codex Astra without blocking!
+        codex_only = {
+            "inheritedProviderInstanceId": "codex",
+            "inheritedModel": "gpt-6.3-astra",
+            "providers": [
+                {"providerInstanceId": "codex", "driverKind": "codex", "models": ["gpt-6.3-astra", "gpt-6.2-sol"]},
+            ],
+        }
+        plan_co = planner.plan_collaboration(self.reg, caps=codex_only, local_models=[], task_type="research")
+        self.assertEqual(plan_co["nicheMap"]["researcher"]["providerInstanceId"], "codex")
+        self.assertEqual(plan_co["nicheMap"]["researcher"]["model"], "gpt-6.3-astra")
+        self.assertFalse(plan_co["nicheMap"]["researcher"].get("belowCapabilityFloor", False))
+        # Codex-only fallback MUST transparently disclose limited web tooling rather than claiming native deep-web
+        self.assertEqual(plan_co["nicheMap"]["researcher"]["webTool"], "limited")
+        self.assertTrue(plan_co["nicheMap"]["researcher"]["webToolLimited"])
+        self.assertIn("webToolDisclosure", plan_co["nicheMap"]["researcher"])
+        self.assertNotIn("具备原生联网深读工具链", plan_co["strategy"]["recommendedWorkflow"][0]["purpose"])
+
+    def test_v450_audit_hardening_all_eleven_guards(self):
+        # 1. Researcher R1 & R2: compound parentheticals stripped cleanly, while non-thinking/none stays isolated
+        self.assertEqual(benchmarks.canonical_model_slug("DeepSeek-V4-Pro (High, 20260813)"), "deepseek-v4-pro")
+        self.assertEqual(benchmarks.canonical_model_slug("Claude Opus 4.5 (High, 32K, 20251101)"), "claude-opus-4.5")
+        self.assertEqual(benchmarks.canonical_model_slug("Grok 4.20 Beta (Reasoning, 0309)"), "grok-4.20-beta")
+        self.assertNotEqual(benchmarks.canonical_model_slug("Gemini 4 Neon (No Thinking)"), "gemini-4-neon")
+        self.assertNotEqual(benchmarks.canonical_model_slug("GPT-6.3 Astra (None)"), "gpt-6.3-astra")
+        self.assertNotEqual(benchmarks.canonical_model_slug("GPT-5.2 (Search, Non-Reasoning)"), "gpt-5.2")
+
+        # 2. H1: Claude readonly uses WebSearch+WebFetch ONLY on web-research roles (and `--tools ""` otherwise);
+        #    Codex adds `--search` ONLY on web-research roles; disabled webTool is blocked from researcher;
+        #    cursor/gemini-4-neon alone discloses webToolLimited=True and never claims native deep-web tools.
+        argv_cl_rev, _ = transport_cli.native_command("claude", "claude", {"model": "claude-opus-5-5"}, True, "diff", role="reviewer-eng")
+        self.assertEqual(argv_cl_rev[argv_cl_rev.index("--tools") + 1], "")
+        argv_cl_res, _ = transport_cli.native_command("claude", "claude", {"model": "claude-opus-5-5"}, True, "research", role="researcher")
+        self.assertIn("WebSearch", argv_cl_res[argv_cl_res.index("--tools") + 1])
+        self.assertIn("WebFetch", argv_cl_res[argv_cl_res.index("--tools") + 1])
+        argv_cx_res, _ = transport_cli.native_command("codex", "codex", {"model": "gpt-6.3-astra"}, True, "research", role="researcher")
+        self.assertEqual(argv_cx_res[1], "--search")
+        argv_cx_cod, _ = transport_cli.native_command("codex", "codex", {"model": "gpt-6.3-astra"}, True, "code", role="builder-fast")
+        self.assertNotIn("--search", argv_cx_cod)
+
+        cursor_only = {"providers": [{"providerInstanceId": "cursor", "driverKind": "cursor", "models": ["gemini-4-neon"]}]}
+        plan_cur = planner.plan_collaboration(self.reg, caps=cursor_only, local_models=[], task_type="research")
+        self.assertTrue(plan_cur["nicheMap"]["researcher"]["webToolLimited"])
+        self.assertNotIn("具备原生联网深读工具链", plan_cur["strategy"]["recommendedWorkflow"][0]["purpose"])
+        # Agent with webTool="disabled" is strictly blocked by passes_niche_gate on researcher
+        disabled_unit = {**planner.profile_model(self.reg, model="gemini-4-neon", provider="antigravity", benchmark_cache=None),
+                         "model": "gemini-4-neon", "webTool": "disabled"}
+        self.assertFalse(planner.passes_niche_gate(self.reg, "researcher", disabled_unit)[0])
+
+        # 3. H2: CLI `local_targets()` / `candidates()` parity with `plan` across all 3 Codex-reproduced paths
+        self.cli("config", "reset")
+        catalog = {row["id"]: row for row in self.reg["cliCatalog"]}
+        # 3a. Codex + registered Gemini ACP on researcher -> Gemini ACP wins in BOTH plan and CLI!
+        self.cli("config", "agent", "add", "gemini", "gemini-4-neon")
+        disc_3a = {"codex": "/fake/codex", "gemini": "/fake/gemini"}
+        plan_3a = planner.plan_collaboration(self.reg, discovered_clis=disc_3a, local_models=[], task_type="research")
+        cli_3a = list(transport_cli.local_targets({}, self.reg, "researcher", state.read_state(), catalog, discovered=disc_3a))
+        self.assertEqual(plan_3a["nicheMap"]["researcher"]["cliId"], "gemini")
+        self.assertEqual(cli_3a[0]["cliId"], "gemini")
+
+        # 3b. Native Grok + Cursor Grok (calibrated search=77) -> proxy penalty applies in BOTH plan and CLI!
+        self.cli("config", "reset")
+        self.cli("config", "rate", "set", "cursor/grok-4.7", "--tendencies", "search=77")
+        disc_3b = {"grok": "/fake/grok", "cursor-grok": "/fake/cursor-agent"}
+        plan_3b = planner.plan_collaboration(self.reg, discovered_clis=disc_3b, local_models=[], task_type="research")
+        cli_3b = list(transport_cli.local_targets({}, self.reg, "scout-global", state.read_state(), catalog, discovered=disc_3b))
+        self.assertEqual(plan_3b["nicheMap"]["scout-global"]["cliId"], "grok")
+        self.assertEqual(cli_3b[0]["cliId"], "grok")
+
+        # 3c. `antigravity/*` override with Carbon calibrated -> cand_index preserved so plan & CLI agree!
+        self.cli("config", "reset")
+        self.cli("config", "rate", "set", "antigravity/gemini-4-carbon", "--intelligence", "98", "--tendencies", "search=97")
+        self.cli("config", "niche", "set", "researcher", "antigravity/*", "--mode", "override")
+        disc_3c = {"antigravity": "/fake/agy"}
+        plan_3c = planner.plan_collaboration(self.reg, discovered_clis=disc_3c, local_models=[], task_type="research")
+        cli_3c = list(transport_cli.local_targets({}, self.reg, "researcher", state.read_state(), catalog, discovered=disc_3c))
+        self.assertEqual(plan_3c["nicheMap"]["researcher"]["model"], cli_3c[0]["model"])
+
+        # 4. H3: Legacy migration preserves valid constraints, merges deterministically, and normalizes case
+        self.cli("config", "reset")
+        cfg_file = local_config.config_path()
+        cfg_file.write_text(json.dumps({
+            "schema": local_config.SCHEMA, "interfaces": {}, "niches": {}, "preferences": {},
+            "modelRatings": {
+                "codex/gpt-6.3-astra": {"maxComplexity": "low", "scores": {"research": None}},
+                "antigravity/gemini-4-neon": {"scores": {"research": 5}, "tendencies": {"writing": 86}},
+                "acme/ord1": {"scores": {"search": 5, "research": 99}},
+                "acme/ord2": {"scores": {"research": 99, "search": 5}},
+                "antigravity/gemini-4-carbon": {"tendencies": {"Search": 1}},
+            },
+        }), encoding="utf-8")
+        mig = local_config.read_local_config()
+        self.assertEqual(mig["modelRatings"]["codex/gpt-6.3-astra"], {"maxComplexity": "low"})
+        p_astra = planner.profile_model(self.reg, model="gpt-6.3-astra", provider="codex", local_config=mig, benchmark_cache=None)
+        self.assertEqual(p_astra["maxComplexity"], "low")
+        self.assertFalse(planner.passes_niche_gate(self.reg, "researcher", p_astra)[0])
+        p_neon = planner.profile_model(self.reg, model="gemini-4-neon", provider="antigravity", local_config=mig, benchmark_cache=None)
+        self.assertEqual(p_neon["tendencies"]["search"], 5.0)
+        self.assertFalse(planner.passes_niche_gate(self.reg, "researcher", p_neon)[0])
+        self.assertEqual(mig["modelRatings"]["acme/ord1"]["tendencies"]["search"], 5)
+        self.assertEqual(mig["modelRatings"]["acme/ord2"]["tendencies"]["search"], 5)
+        p_carb = planner.profile_model(self.reg, model="gemini-4-carbon", provider="antigravity", local_config=mig, benchmark_cache=None)
+        self.assertEqual(p_carb["tendencies"]["search"], 1.0)
+        self.assertFalse(planner.passes_niche_gate(self.reg, "researcher", p_carb)[0])
+
+        # 5. M1: `prepare()` routes open-web research investigate prompts to `researcher`, coding prompts to `builder-fast`
+        from engine import modes as aox_modes
+        cards = aox_modes.load_modes(self.reg)
+        prep_res = transport_cli.prepare({"mode": "investigate", "folder": str(self.folder), "prompt": "全网调研竞品市场与财报"}, self.reg, cards)
+        prep_cod = transport_cli.prepare({"mode": "investigate", "folder": str(self.folder), "prompt": "检查源码 bug 与单测"}, self.reg, cards)
+        prep_exp = transport_cli.prepare({"mode": "investigate", "folder": str(self.folder), "prompt": "全网调研竞品市场", "role": "builder-fast"}, self.reg, cards)
+        self.assertEqual(prep_res["role"], "researcher")
+        self.assertEqual(prep_cod["role"], "builder-fast")
+        self.assertEqual(prep_exp["role"], "builder-fast")
+
+        # 6. M2: Search-only partial LMArena refresh fails safely without overwriting valid existing cache
+        snap_ok = benchmarks.refresh_benchmarks(write=True, fetcher=TestExternalBenchmarks._mock_fetcher(self))
+        self.assertGreater(snap_ok["modelCount"], 0)
+        def search_only_fetcher(url, timeout=20):
+            if "config=search" in url:
+                return TestExternalBenchmarks._mock_fetcher(self)(url, timeout=timeout)
+            raise RuntimeError("other tracks down")
+        with self.assertRaises(RuntimeError):
+            benchmarks.refresh_benchmarks(source="lmarena", write=True, fetcher=search_only_fetcher)
+        # Valid cache on disk MUST remain intact!
+        self.assertIsNotNone(benchmarks.read_benchmark_cache())
+        self.assertEqual(benchmarks.read_benchmark_cache()["modelCount"], snap_ok["modelCount"])
+        self.cli("bench", "clear")
+
+        # 7. M3: Unmeasured `search` NEVER surfaces as a false inclination even after Terminal-Bench lowers coding
+        ep_m3 = {"source": "epoch-eci", "publishDate": "2026-12-10", "anchor": 170.0, "count": 2, "models": {
+            "m3-a": {"rawName": "M3-A", "raw": 168.0, "norm": 95.0, "date": "2026-12-10", "org": "X"},
+            "m3-b": {"rawName": "M3-B", "raw": 165.0, "norm": 90.0, "date": "2026-12-10", "org": "X"},
+        }}
+        lm_m3 = {"source": "lmarena", "publishDate": "2026-12-14", "tracks": {
+            "text_coding": {"track": "text_coding", "trait": "coding", "weight": 1.0, "publishDate": "2026-12-14", "anchor": 1500, "count": 2,
+                            "models": {"m3-a": {"raw": 1350, "norm": 60.0, "rawName": "M3-A", "date": "2026-12-14"},
+                                       "m3-b": {"raw": 1520, "norm": 99.0, "rawName": "M3-B", "date": "2026-12-14"}}},
+            "text_creative_writing": {"track": "text_creative_writing", "trait": "writing", "weight": 1.0, "publishDate": "2026-12-14", "anchor": 1500, "count": 2,
+                                      "models": {"m3-a": {"raw": 1350, "norm": 60.0, "rawName": "M3-A", "date": "2026-12-14"},
+                                                 "m3-b": {"raw": 1450, "norm": 81.0, "rawName": "M3-B", "date": "2026-12-14"}}},
+            "text_hard_prompts": {"track": "text_hard_prompts", "trait": "reasoning", "weight": 1.0, "publishDate": "2026-12-14", "anchor": 1500, "count": 1,
+                                  "models": {"m3-b": {"raw": 1480, "norm": 90.0, "rawName": "M3-B", "date": "2026-12-14"}}},
+        }}
+        tb_m3 = {"source": "terminal-bench", "publishDate": "2026-12-12", "anchor": 68.0, "count": 1, "pairCount": 1, "pairs": {
+            "codex/m3-b": {"agent": "codex", "rawAgent": "codex", "modelSlug": "m3-b", "rawModel": "m3-b", "raw": 20.0, "norm": 40.0, "date": "2026-12-12"},
+        }}
+        snap_m3 = benchmarks.compile_benchmark_snapshot(ep_m3, lm_m3, tb_m3)
+        self.assertNotIn("search", snap_m3["models"]["m3-a"]["inclination"])
+        _, rec_m3b_codex = benchmarks.lookup_benchmark("m3-b", cache=snap_m3, channel="codex")
+        self.assertNotIn("search", rec_m3b_codex["inclination"])
+
+        # 8. M4: Research workflow guards missing roles, unverified coordinator-native, and all-weak optional steps
+        self.cli("config", "reset")
+        dual = {"providers": [
+            {"providerInstanceId": "antigravity", "driverKind": "antigravity", "models": ["gemini-4-neon"]},
+            {"providerInstanceId": "codex", "driverKind": "codex", "models": ["gpt-6.3-astra"]},
+        ]}
+        plan_sub = planner.plan_collaboration(self.reg, caps=dual, local_models=[], task_type="research", roles=["scanner", "scout-cn"])
+        self.assertTrue(len(plan_sub["strategy"]["recommendedWorkflow"]) >= 1)
+        self.cli("config", "niche", "set", "researcher", "coordinator-native", "--mode", "override")
+        plan_unv = planner.plan_collaboration(self.reg, caps=dual, host="codex", local_models=[], task_type="research")
+        res_step = plan_unv["strategy"]["recommendedWorkflow"][0]
+        self.assertFalse(res_step["supportsFanOut"])
+        self.assertIn("未验证", res_step["purpose"])
+        self.cli("config", "reset")
+        weak3 = {"providers": [
+            {"providerInstanceId": "antigravity", "driverKind": "antigravity", "models": ["gemini-3-flash"]},
+            {"providerInstanceId": "codex", "driverKind": "codex", "models": ["gpt-6-luna"]},
+            {"providerInstanceId": "kimi-code", "driverKind": "acpRegistry", "models": ["kimi-mini"]},
+        ]}
+        plan_w3 = planner.plan_collaboration(self.reg, caps=weak3, local_models=[], task_type="research")
+        for st in plan_w3["strategy"]["recommendedWorkflow"]:
+            if st["optional"]:
+                self.assertFalse(st["belowCapabilityFloor"], st)
+
+        # 9. M5: Unknown custom channels & native deepseek are NEVER penalized as third-party proxies
+        p_custom = {"providerInstanceId": "custom", "driverKind": "custom", "cliId": "custom", "brainFamily": "gemini"}
+        p_ds = {"providerInstanceId": "deepseek", "driverKind": "deepseek", "cliId": "deepseek", "brainFamily": "deepseek"}
+        p_cur_gem = {"providerInstanceId": "cursor", "driverKind": "cursor", "cliId": "cursor", "brainFamily": "gemini"}
+        self.assertFalse(planner._is_third_party_proxy_channel(p_custom, self.reg))
+        self.assertFalse(planner._is_third_party_proxy_channel(p_ds, self.reg))
+        self.assertTrue(planner._is_third_party_proxy_channel(p_cur_gem, self.reg))
+
+        # 10. L1: CLI `--scores` accepts legacy v4.2 dimensions while `--tendencies` enforces modern names strictly
+        self.cli("config", "reset")
+        r_leg = self.cli("config", "rate", "set", "acme/leg", "--scores", "research=92,architecture=93,speed=5")
+        self.assertEqual(r_leg["rating"]["tendencies"], {"search": 92, "reasoning": 93})
+        r_bad = self.cli("config", "rate", "set", "acme/leg2", "--tendencies", "research=92", expect_ok=False)
+        self.assertNotEqual(r_bad.returncode, 0)
+
+    def test_v450_round2_signoff_five_edge_closures(self):
+        # 1. H1: webTool="disabled" hard gate applies EVEN when enforceComplexityGates=False;
+        #    native_search does NOT claim native deep-web; dispatch() preserves webTool/webToolLimited/webToolDisclosure
+        self.cli("config", "reset")
+        lcfg_off = local_config.read_local_config()
+        lcfg_off["preferences"]["enforceComplexityGates"] = False
+        caps_def = {"providers": [{"providerInstanceId": "codex", "driverKind": "codex", "models": ["default"]}]}
+        plan_def = planner.plan_collaboration(self.reg, caps=caps_def, local_models=[], local_config=lcfg_off, task_type="research")
+        self.assertTrue(plan_def["nicheMap"]["researcher"].get("belowCapabilityFloor"))
+        self.assertEqual(plan_def["status"], "DEGRADED_START")
+
+        # native_search (`cursor/grok-4.7` calibrated S/high) must NOT claim "具备原生联网深读工具链"
+        self.cli("config", "rate", "set", "cursor/grok-4.7", "--intelligence", "95", "--tendencies", "search=96")
+        caps_ns = {"providers": [{"providerInstanceId": "cursor", "driverKind": "cursor", "models": ["grok-4.7"]}]}
+        plan_ns = planner.plan_collaboration(self.reg, caps=caps_ns, local_models=[], task_type="research")
+        self.assertEqual(plan_ns["nicheMap"]["researcher"]["webTool"], "native_search")
+        self.assertNotIn("具备原生联网深读工具链", plan_ns["strategy"]["recommendedWorkflow"][0]["purpose"])
+
+        # CLI dispatch receipt carries webTool, webToolLimited, and webToolDisclosure (both auto & explicit --cli codex)
+        self.cli("config", "reset")
+        self.install_mock("codex", "import sys\n_ = sys.stdin.read()\nprint('codex research ok')")
+        with patch.dict(os.environ, {"PATH": self.isolated_path()}):
+            res_auto = transport_cli.run_job(dict(mode="investigate", folder=str(self.folder),
+                                                  role="researcher", prompt="调研竞品"))
+            res_exp = transport_cli.run_job(dict(mode="investigate", folder=str(self.folder),
+                                                 role="researcher", cli="codex", model="gpt-6.3-astra", prompt="调研竞品"))
+        for r in (res_auto, res_exp):
+            self.assertEqual(r["exitCode"], 0, r)
+            self.assertEqual(r["webTool"], "limited")
+            self.assertTrue(r["webToolLimited"])
+            self.assertIn("webToolDisclosure", r)
+
+        # 2. H2: Registering codex/gpt-6.2-sol does NOT leak Astra into scanner or preset-pinned advisor;
+        #    calibrated native Grok (99/99) beats Codex on researcher in BOTH plan and CLI
+        self.cli("config", "reset")
+        self.cli("config", "agent", "add", "codex", "gpt-6.2-sol")
+        catalog = {row["id"]: row for row in self.reg["cliCatalog"]}
+        disc_cx = {"codex": "/fake/codex"}
+        sc_models = [c["model"] for c in registry.candidates(self.reg, "scanner", state.read_state(), discovered=disc_cx)]
+        self.assertEqual(sc_models, ["gpt-6.2-sol"])
+        self.cli("preset", "apply", "agy-codex-opus")
+        reg_preset = registry.load_registry()
+        adv_clis = [c["cliId"] for c in registry.candidates(
+            reg_preset, "advisor", state.read_state(), discovered={"antigravity": "/fake/agy", "codex": "/fake/codex"}
+        )]
+        self.assertNotIn("codex", adv_clis)
+        self.cli("preset", "clear")
+
+        self.cli("config", "reset")
+        self.cli("config", "rate", "set", "grok/grok-4.7", "--intelligence", "99", "--tendencies", "search=99")
+        disc_gc = {"grok": "/fake/grok", "codex": "/fake/codex"}
+        plan_gc = planner.plan_collaboration(self.reg, discovered_clis=disc_gc, local_models=[], task_type="research")
+        cli_gc = list(transport_cli.local_targets({}, self.reg, "researcher", state.read_state(), catalog, discovered=disc_gc))
+        self.assertEqual(plan_gc["nicheMap"]["researcher"]["cliId"], "grok")
+        self.assertEqual(cli_gc[0]["cliId"], "grok")
+
+        # 3. M1: Open-web CN financial query -> researcher; code/unit-test investigate -> builder-fast
+        from engine import modes as aox_modes
+        cards = aox_modes.load_modes(self.reg)
+        p_fin = transport_cli.prepare({"mode": "investigate", "folder": str(self.folder),
+                                       "prompt": "联网查一下腾讯最新财报并给出原文链接"}, self.reg, cards)
+        p_ut = transport_cli.prepare({"mode": "investigate", "folder": str(self.folder),
+                                      "prompt": "Investigate a failing unit test in parser.py"}, self.reg, cards)
+        self.assertEqual(p_fin["role"], "researcher")
+        self.assertEqual(p_ut["role"], "builder-fast")
+
+        # 4. M3: Unknown cloud model & Epoch-only local model calibrated on coding/writing NEVER get fake `search` inclination
+        self.cli("config", "reset")
+        self.cli("config", "rate", "set", "acme/mystery-x", "--tendencies", "coding=45,writing=55")
+        self.cli("config", "rate", "set", "local/qwen3:32b", "--tendencies", "coding=45,writing=55")
+        lcfg_m3 = local_config.read_local_config()
+        p_unk = planner.profile_model(self.reg, model="mystery-x", provider="acme", local_config=lcfg_m3, benchmark_cache=None)
+        self.assertNotIn("search", p_unk["inclination"])
+        ep_only_cache = benchmarks.compile_benchmark_snapshot(
+            epoch_data={"source": "epoch-eci", "publishDate": "2026-12-10", "anchor": 170.0, "count": 1,
+                        "models": {"qwen-3-32b": {"rawName": "Qwen3-32B", "raw": 140.0, "norm": 72.0, "date": "2026-12-10", "org": "Alibaba"}}},
+        )
+        p_loc = planner.profile_model(self.reg, model="qwen3:32b", provider="local", transport="local",
+                                      local_tier="large", local_config=lcfg_m3, benchmark_cache=ep_only_cache)
+        self.assertNotIn("search", p_loc["inclination"])
+
+        # 5. M4: All-weak Grok with roles=[researcher,scout-global] OR [researcher,local-worker] returns DEGRADED_START
+        self.cli("config", "reset")
+        self.cli("config", "rate", "set", "grok-4.7", "--grade", "C", "--max-complexity", "low")
+        weak_grok = {"providers": [{"providerInstanceId": "grok", "driverKind": "grok", "models": ["grok-4.7"]}]}
+        p_w1 = planner.plan_collaboration(self.reg, caps=weak_grok, local_models=[],
+                                          task_type="research", roles=["researcher", "scout-global"])
+        self.assertEqual(p_w1["status"], "DEGRADED_START")
+        fake_loc = [{"model": "qwen3:32b", "endpoint": "http://127.0.0.1:11434", "kind": "ollama", "tier": "large"}]
+        p_w2 = planner.plan_collaboration(self.reg, caps=weak_grok, local_models=fake_loc,
+                                          task_type="research", roles=["researcher", "local-worker"])
+        self.assertEqual(p_w2["status"], "DEGRADED_START")
+
+        # 6. Round-3 final closures:
+        # 6a. H1: --force / allowBelowFloor CANNOT bypass physical webTool="disabled" (codex/default on researcher)
+        self.cli("config", "reset")
+        with self.assertRaises(registry.PolicyError):
+            list(transport_cli.local_targets(
+                {"cli": "codex", "model": "default", "allowBelowFloor": True},
+                self.reg, "researcher", state.read_state(), catalog, discovered={"codex": "/fake/codex"},
+            ))
+        # 6b. H2: Under agy-codex-opus, plan & CLI agree across ALL 3 quota states:
+        #     (i) AGY full -> Opus; (ii) ONLY Opus no_quota -> Neon (sameBrainFallback); (iii) ALL AGY no_quota -> Codex Astra
+        self.cli("preset", "apply", "agy-codex-opus")
+        reg_pr = registry.load_registry()
+        disc_pr = {"antigravity": "/fake/agy", "codex": "/fake/codex"}
+        p_full = planner.plan_collaboration(reg_pr, discovered_clis=disc_pr, host="antigravity/gemini-4-neon", local_models=[], task_type="architecture")
+        cli_full = list(transport_cli.local_targets({}, reg_pr, "advisor", state.read_state(), catalog, discovered=disc_pr))
+        self.assertEqual((p_full["nicheMap"]["advisor"]["cliId"], p_full["nicheMap"]["advisor"]["model"]), ("antigravity", "claude-opus-5-5"))
+        self.assertEqual((cli_full[0]["cliId"], cli_full[0]["model"]), ("antigravity", "claude-opus-5-5"))
+
+        self.cli("config", "quota", "set", "antigravity/claude-opus-5-5", "no_quota")
+        p_part = planner.plan_collaboration(reg_pr, discovered_clis=disc_pr, host="antigravity/gemini-4-neon", local_models=[], task_type="architecture")
+        cli_part = list(transport_cli.local_targets({}, reg_pr, "advisor", state.read_state(), catalog, discovered=disc_pr))
+        self.assertEqual((p_part["nicheMap"]["advisor"]["cliId"], p_part["nicheMap"]["advisor"]["model"]), ("antigravity", "gemini-4-neon"))
+        self.assertEqual((cli_part[0]["cliId"], cli_part[0]["model"]), ("antigravity", "gemini-4-neon"))
+
+        self.cli("config", "quota", "set", "antigravity/*", "no_quota")
+        p_pr = planner.plan_collaboration(reg_pr, discovered_clis=disc_pr, host="antigravity/gemini-4-neon", local_models=[], task_type="architecture")
+        cli_pr = list(transport_cli.local_targets({}, reg_pr, "advisor", state.read_state(), catalog, discovered=disc_pr))
+        self.assertEqual((p_pr["nicheMap"]["advisor"]["cliId"], p_pr["nicheMap"]["advisor"]["model"]), ("codex", "gpt-6.3-astra"))
+        self.assertEqual((cli_pr[0]["cliId"], cli_pr[0]["model"]), ("codex", "gpt-6.3-astra"))
+        self.cli("preset", "clear")
+        # 6c. M1: English "financial report" does NOT false-match substring "repo"
+        p_en_fin = transport_cli.prepare({"mode": "investigate", "folder": str(self.folder),
+                                          "prompt": "Web search for Tencent's latest financial report"}, self.reg, cards)
+        self.assertEqual(p_en_fin["role"], "researcher")
+        # 6d. M4: B-grade Grok with scanner pinned to local-worker MUST select qualified web-capable scout-global -> READY
+        self.cli("config", "reset")
+        self.cli("config", "niche", "set", "scanner", "local-worker", "--mode", "override")
+        b_grok = {"providers": [{"providerInstanceId": "grok", "driverKind": "grok", "models": ["grok-4.7"]}]}
+        p_b_grok = planner.plan_collaboration(self.reg, caps=b_grok, local_models=fake_loc, task_type="research")
+        self.assertEqual(p_b_grok["status"], "READY")
+        self.assertEqual(
+            [w["role"] for w in p_b_grok["strategy"]["recommendedWorkflow"] if not w["optional"]],
+            ["scout-global"],
+        )
+
+
+
 

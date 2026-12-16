@@ -29,30 +29,92 @@ _UNSET = object()
 
 BULK_NICHE_TAGS = frozenset({"fast", "reading", "batch"})
 HIGH_INTENSITY_TAGS = frozenset({"deep", "architecture", "reasoning", "review", "redteam"})
-SPECIALTY_TAGS = frozenset({"cn", "redteam", "search"})
+SPECIALTY_TAGS = frozenset({"cn", "redteam", "search", "social", "web-deep"})
 
 TASK_KEYWORDS = (
     ("bulk", ("批量", "初筛", "降噪", "分类", "打标", "定时", "抽取", "batch", "bulk", "triage", "classify")),
     ("architecture", ("架构", "设计", "选型", "规划", "机制", "0->1", "0→1", "schema", "architecture", "design", "rfc")),
     ("review", ("审查", "评审", "复核", "红队", "压测", "审计", "review", "redteam", "audit", "critique")),
-    ("research", ("调研", "检索", "竞品", "情报", "查证", "市场", "舆情", "research", "investigate", "search", "benchmark")),
+    ("research", ("调研", "检索", "竞品", "情报", "查证", "市场", "舆情", "联网", "全网", "财报", "研报", "原文链接", "research", "search", "benchmark")),
     ("writing", ("策划案", "文档", "手册", "汇报", "报告", "写作", "精修", "spec", "doc", "write", "report", "manual")),
     ("coding", ("代码", "实现", "开发", "修复", "重构", "脚本", "单测", "测试", "bug", "code", "implement", "fix", "refactor", "build", "test")),
 )
 
 PROVIDER_DEFAULT_STRENGTHS = {
-    "antigravity": ["reasoning", "planning", "writing"],
+    "antigravity": ["reasoning", "planning", "writing", "search", "web-deep"],
     "codex": ["coding", "deep", "review"],
-    "claude": ["reasoning", "architecture", "coding", "review", "writing"],
-    "grok": ["search", "redteam", "review"],
-    "cursor": ["coding", "search"],
-    "kimi": ["search", "cn", "coding"],
+    "claude": ["reasoning", "architecture", "coding", "review", "writing", "search", "web-deep"],
+    "grok": ["search", "social", "web-deep", "redteam", "review"],
+    "cursor": ["coding"],
+    "kimi": ["search", "cn", "web-deep", "coding"],
     "deepseek": ["reasoning", "coding", "cn"],
     "qwen": ["coding", "cn", "fast"],
-    "gemini": ["reasoning", "planning", "fast"],
-    "opencode": ["coding", "reasoning"],
+    "gemini": ["reasoning", "planning", "fast", "search", "web-deep"],
+    "opencode": ["coding", "reasoning", "web-deep"],
     "dsh": ["coding", "reasoning", "cn"],
 }
+
+_DEFAULT_CHANNEL_CAPABILITIES = {
+    "antigravity": {"nativeBrains": ["gemini"], "proxyShell": True, "webTool": "native_deep"},
+    "gemini": {"nativeBrains": ["gemini"], "proxyShell": False, "webTool": "native_deep"},
+    "claude": {"nativeBrains": ["claude"], "proxyShell": False, "webTool": "native_deep"},
+    "grok": {"nativeBrains": ["grok"], "proxyShell": False, "webTool": "native_deep"},
+    "kimi": {"nativeBrains": ["kimi"], "proxyShell": False, "webTool": "native_deep"},
+    "codex": {"nativeBrains": ["openai"], "proxyShell": False, "webTool": "limited"},
+    "cursor": {"nativeBrains": [], "proxyShell": True, "webTool": "limited"},
+    "opencode": {"nativeBrains": [], "proxyShell": True, "webTool": "limited"},
+    "dsh": {"nativeBrains": ["deepseek"], "proxyShell": True, "webTool": "unknown"},
+    "deepseek": {"nativeBrains": ["deepseek"], "proxyShell": False, "webTool": "unknown"},
+    "qwen": {"nativeBrains": ["qwen"], "proxyShell": False, "webTool": "unknown"},
+    "codebuddy": {"nativeBrains": [], "proxyShell": True, "webTool": "unknown"},
+    "hermes": {"nativeBrains": [], "proxyShell": True, "webTool": "unknown"},
+    "pi": {"nativeBrains": [], "proxyShell": True, "webTool": "unknown"},
+}
+
+
+def _channel_meta(registry, canon_ch):
+    reg_caps = (registry or {}).get("channelCapabilities") or {}
+    if canon_ch in reg_caps and isinstance(reg_caps[canon_ch], dict):
+        return reg_caps[canon_ch]
+    return _DEFAULT_CHANNEL_CAPABILITIES.get(canon_ch)
+
+
+def _channel_default_strengths(registry, canon_ch):
+    meta = _channel_meta(registry, canon_ch)
+    if meta and isinstance(meta.get("strengths"), list):
+        return list(meta["strengths"])
+    return list(PROVIDER_DEFAULT_STRENGTHS.get(canon_ch, []))
+
+
+def _resolve_web_tool(registry, canon_ch, *, brain_family=None, transport="t3", placeholder=False):
+    if placeholder or transport == "local":
+        return "disabled"
+    meta = _channel_meta(registry, canon_ch)
+    if meta:
+        wt = str(meta.get("webTool") or "unknown")
+        # Grok models exposed via Cursor / Grok Build retain native Grok search tooling.
+        if canon_ch == "cursor" and brain_family == "grok" and wt == "limited":
+            return "native_search"
+        return wt
+    return "unknown"
+
+
+def web_tool_disclosure(role_spec, channel_label, web_tool):
+    """Return (web_tool_limited, disclosure_text) for web-requiring niches."""
+    if not role_spec or not role_spec.get("requiresWebTool"):
+        return False, None
+    wt = str(web_tool or "unknown")
+    if wt == "native_deep":
+        return False, None
+    if wt == "native_search":
+        return False, (
+            f"当前通道 {channel_label} 具备原生实时联网检索（webTool=native_search），"
+            "偏实时快讯与社媒检索而非全网长页深读，关键财报与深页原链请按需复核。"
+        )
+    return True, (
+        f"当前通道 {channel_label} 的联网/深读工具状态为 {wt}（非原生全网深读工具链），"
+        "关键财报、长网页与一手原链建议人工复核或优先切至具备原生搜索与深读能力的通道。"
+    )
 
 PROVIDER_DEFAULT_BRAIN = {
     "codex": "openai",
@@ -187,19 +249,32 @@ def _runtime_calibration(registry, metrics, *, provider=None, driver=None, cli_i
 
 
 def _extract_tendencies_from_entry(entry):
-    raw = entry.get("tendencies")
-    if isinstance(raw, dict) and raw:
-        return {k: float(v) for k, v in raw.items() if k in VALID_TENDENCIES}
+    out = {}
+    prec = {}
     legacy = entry.get("scores")
     if isinstance(legacy, dict) and legacy:
-        out = {}
         for k, v in legacy.items():
-            lk = str(k).casefold()
-            mapped = "reasoning" if lk == "architecture" else lk
+            if type(v) not in (int, float) or not 0 <= v <= 100:
+                continue
+            lk = str(k).strip().casefold()
+            if lk == "speed":
+                continue
+            mapped = "reasoning" if lk == "architecture" else ("search" if lk == "research" else lk)
             if mapped in VALID_TENDENCIES:
-                out[mapped] = float(v)
-        return out
-    return None
+                rank = 2 if lk == mapped else 1
+                if rank >= prec.get(mapped, 0):
+                    out[mapped] = float(v)
+                    prec[mapped] = rank
+    raw = entry.get("tendencies")
+    if isinstance(raw, dict) and raw:
+        for k, v in raw.items():
+            if type(v) not in (int, float) or not 0 <= v <= 100:
+                continue
+            lk = str(k).strip().casefold()
+            if lk in VALID_TENDENCIES:
+                out[lk] = float(v)
+                prec[lk] = 3
+    return out or None
 
 
 def _apply_local_rating(base, rating_key, rating_entry):
@@ -251,7 +326,10 @@ def _apply_local_rating(base, rating_key, rating_entry):
     else:
         max_complexity = base["maxComplexity"]
 
-    inclination = derive_inclination(tendencies)
+    measured = set(base.get("measuredTraits") or [])
+    if explicit_tend:
+        measured.update(explicit_tend.keys())
+    inclination = derive_inclination(tendencies, measured_traits=measured)
     strengths = list(base.get("strengths", []))
     for dim, tags_to_add in (
         ("reasoning", ("reasoning", "architecture", "review")),
@@ -267,6 +345,7 @@ def _apply_local_rating(base, rating_key, rating_entry):
         intelligence=_clamp_score(intelligence),
         tendencies={k: _clamp_score(v) for k, v in tendencies.items()},
         inclination=inclination,
+        measuredTraits=sorted(measured),
         quality=round(intelligence),
         grade=grade,
         maxComplexity=max_complexity,
@@ -308,30 +387,33 @@ def profile_model(
         if bm_rec is not None and not bm_rec.get("agentOnly"):
             intelligence = float(bm_rec["intelligence"])
             tendencies = {k: _clamp_score(bm_rec["tendencies"].get(k, intelligence)) for k in VALID_TENDENCIES}
-            inclination = list(bm_rec.get("inclination") or derive_inclination(tendencies))
+            local_measured = list(bm_rec.get("measuredTraits") or [])
+            inclination = list(bm_rec.get("inclination") or derive_inclination(tendencies, measured_traits=local_measured))
             grade = derive_grade(intelligence)
             rating_source = "benchmark_local:" + "+".join(bm_rec.get("sources") or [])
             bm_sources = list(bm_rec.get("sources") or [])
             bm_date = bm_rec.get("latestDate", "")
         else:
+            local_measured = []
             if local_tier == "large":
                 intelligence = 72.0
-                tendencies = {"reasoning": 72.0, "coding": 74.0, "writing": 70.0}
+                tendencies = {"reasoning": 72.0, "coding": 74.0, "writing": 70.0, "search": 64.0}
             elif local_tier == "medium":
                 intelligence = 62.0
-                tendencies = {"reasoning": 60.0, "coding": 64.0, "writing": 60.0}
+                tendencies = {"reasoning": 60.0, "coding": 64.0, "writing": 60.0, "search": 54.0}
             else:
                 intelligence = 50.0
-                tendencies = {"reasoning": 48.0, "coding": 52.0, "writing": 50.0}
+                tendencies = {"reasoning": 48.0, "coding": 52.0, "writing": 50.0, "search": 44.0}
             rating_source = "local_tier_baseline"
             bm_sources = []
             bm_date = ""
             if bm_rec is not None and bm_rec.get("agentOnly"):
                 tendencies["coding"] = _clamp_score(0.45 * tendencies["coding"] + 0.55 * float(bm_rec["coding"]))
+                local_measured.append("coding")
                 rating_source += f"+tbench[{bm_rec.get('agentChannel', 'local')}]"
                 bm_sources = ["terminal-bench"]
                 bm_date = bm_rec.get("latestDate", "")
-            inclination = derive_inclination(tendencies)
+            inclination = derive_inclination(tendencies, measured_traits=local_measured)
             grade = "C"
         base = {
             "brainFamily": "local",
@@ -342,7 +424,9 @@ def profile_model(
             "quality": round(intelligence),
             "tendencies": tendencies,
             "inclination": inclination,
+            "measuredTraits": sorted(set(local_measured)),
             "strengths": strengths,
+            "webTool": "disabled",
             "paramsB": params_b,
             "placeholder": False,
             "unassessed": False,
@@ -387,18 +471,21 @@ def profile_model(
                 family = infer_brain_family(model, provider, driver, cli_id, registry)
             intelligence = _clamp_score(bm_rec["intelligence"])
             tendencies = {k: _clamp_score(bm_rec["tendencies"].get(k, intelligence)) for k in VALID_TENDENCIES}
-            inclination = list(bm_rec.get("inclination") or derive_inclination(tendencies))
+            bm_measured = list(bm_rec["measuredTraits"]) if "measuredTraits" in bm_rec else None
+            inclination = list(bm_rec.get("inclination") or derive_inclination(tendencies, measured_traits=bm_measured))
             grade = bm_rec.get("grade") or derive_grade(intelligence)
             max_complexity = bm_rec.get("maxComplexity") or derive_max_complexity(intelligence, grade)
             tier = "flagship" if grade == "S" else ("balanced" if grade in ("A", "B") else "fast")
-            # Preserve structural channel capabilities (search/cn/redteam) alongside benchmark traits.
-            strengths = list(PROVIDER_DEFAULT_STRENGTHS.get(canon_ch, []))
+            # Preserve structural channel capabilities (search/web-deep/cn/redteam) alongside benchmark traits.
+            strengths = _channel_default_strengths(registry, canon_ch)
             if matched_rule and matched_rule.get("brainFamily") != "auto-infer":
                 for tag in matched_rule.get("strengths", []):
                     if tag not in strengths:
                         strengths.append(tag)
             for trait in inclination:
-                if trait != "balanced" and trait not in strengths:
+                # Only promote pure cognitive traits from model inclination; shell web-search tooling
+                # (`search` / `web-deep`) stays strictly owned by the runtime channel & explicit profile.
+                if trait in ("reasoning", "coding", "writing") and trait not in strengths:
                     strengths.append(trait)
             if family in {"deepseek", "kimi", "qwen"} and "cn" not in strengths:
                 strengths.append("cn")
@@ -415,6 +502,7 @@ def profile_model(
                 "tendencies": tendencies,
                 "inclination": inclination,
                 "strengths": strengths,
+                "webTool": _resolve_web_tool(registry, canon_ch, brain_family=family, transport=transport, placeholder=False),
                 "placeholder": False,
                 "unassessed": False,
                 "ratingSource": src_label,
@@ -423,6 +511,8 @@ def profile_model(
                 "benchmarkSources": list(bm_rec.get("sources") or []),
                 "benchmarkDate": bm_rec.get("latestDate", ""),
             }
+            if bm_measured is not None:
+                base["measuredTraits"] = bm_measured
         elif matched_rule is not None:
             if is_auto:
                 family = "auto"
@@ -439,6 +529,12 @@ def profile_model(
             grade = matched_rule.get("grade") or derive_grade(intelligence)
             max_complexity = matched_rule.get("maxComplexity") or derive_max_complexity(intelligence, grade)
             inclination = list(matched_rule.get("inclination") or derive_inclination(tendencies))
+            snapshot_strengths = []
+            if not is_auto and not is_weak_rule:
+                snapshot_strengths.extend(_channel_default_strengths(registry, canon_ch))
+            snapshot_strengths.extend(matched_rule.get("strengths", []))
+            if not is_auto and family in {"deepseek", "kimi", "qwen"}:
+                snapshot_strengths.append("cn")
             base = {
                 "brainFamily": family,
                 "tier": matched_rule.get("tier", "balanced"),
@@ -448,10 +544,9 @@ def profile_model(
                 "quality": round(intelligence),
                 "tendencies": tendencies,
                 "inclination": inclination,
-                "strengths": list(dict.fromkeys([
-                    *matched_rule.get("strengths", []),
-                    *(["cn"] if family in {"deepseek", "kimi", "qwen"} else []),
-                ])),
+                "measuredTraits": ["reasoning", "coding", "writing"],
+                "strengths": list(dict.fromkeys(snapshot_strengths)),
+                "webTool": _resolve_web_tool(registry, canon_ch, brain_family=family, transport=transport, placeholder=is_auto),
                 "placeholder": is_auto,
                 "unassessed": False,
                 "ratingSource": "bundled_snapshot",
@@ -463,9 +558,10 @@ def profile_model(
             # Conservative fallback for unknown/unassessed models: qualifies for medium niches (74/B),
             # never auto-promoted into high-complexity roles without external benchmark or local calibration.
             intelligence = 74.0
-            tendencies = {"reasoning": 74.0, "coding": 74.0, "writing": 72.0}
+            tendencies = {"reasoning": 74.0, "coding": 74.0, "writing": 72.0, "search": 72.0}
+            inferred_family = infer_brain_family(model, provider, driver, cli_id, registry)
             base = {
-                "brainFamily": infer_brain_family(model, provider, driver, cli_id, registry),
+                "brainFamily": inferred_family,
                 "tier": "balanced",
                 "grade": "B",
                 "maxComplexity": "medium",
@@ -473,7 +569,9 @@ def profile_model(
                 "quality": round(intelligence),
                 "tendencies": tendencies,
                 "inclination": ["balanced"],
-                "strengths": list(PROVIDER_DEFAULT_STRENGTHS.get(canon_ch, [])),
+                "measuredTraits": [],
+                "strengths": _channel_default_strengths(registry, canon_ch),
+                "webTool": _resolve_web_tool(registry, canon_ch, brain_family=inferred_family, transport=transport, placeholder=False),
                 "placeholder": False,
                 "unassessed": True,
                 "ratingSource": "unassessed_conservative",
@@ -487,7 +585,7 @@ def profile_model(
             tend = dict(base["tendencies"])
             tend["coding"] = _clamp_score(0.45 * tend["coding"] + 0.55 * float(agent_only_overlay["coding"]))
             base["tendencies"] = tend
-            base["inclination"] = derive_inclination(tend)
+            base["inclination"] = derive_inclination(tend, measured_traits=base.get("measuredTraits"))
             base["agentMatched"] = True
             base["benchmarkSlug"] = bm_slug
             base["ratingSource"] = f"{base['ratingSource']}+tbench[{agent_only_overlay.get('agentChannel', canon_ch)}]"
@@ -532,8 +630,11 @@ def _gate_for_complexity(registry, complexity):
 
 
 def passes_niche_gate(registry, role, agent, *, local_config=None):
-    """Determine whether an agent passes the converged intelligence + primaryTrait floor for a niche."""
+    """Determine whether an agent passes physical tool gates and converged intelligence + primaryTrait floor."""
     spec = registry["roles"][canonical_role(role)]
+    # Physical web-tool hard gate always applies even when complexity gates are disabled.
+    if spec.get("requiresWebTool") and agent.get("webTool") == "disabled":
+        return False, f"{agent.get('model')} 当前通道已禁用联网检索工具（webTool=disabled），不得承担 {role}"
     if local_config and local_config.get("preferences", {}).get("enforceComplexityGates") is False:
         return True, None
     complexity = spec.get("complexity", "low")
@@ -1143,6 +1244,35 @@ def _high_capable_families(registry, fleet):
     })
 
 
+def _agent_canonical_channel(agent, registry):
+    driver = agent.get("driverKind")
+    cli_id = agent.get("cliId")
+    provider = agent.get("providerInstanceId") or agent.get("provider")
+    raw_ch = (
+        (cli_id if cli_id and cli_id not in ("acp", "acpRegistry") else provider)
+        if driver in ("acpRegistry", "acp")
+        else (driver or provider or cli_id)
+    )
+    return canonical_channel(raw_ch, registry)
+
+
+def _is_third_party_proxy_channel(agent, registry):
+    """True ONLY when a known registered proxy/aggregator shell hosts a non-native brain family.
+
+    Unknown custom channels (e.g. `custom/*`, `acme/*`) and first-party channels are NEVER penalized.
+    """
+    if not agent or agent.get("placeholder") or agent.get("transport") == "local":
+        return False
+    ch = _agent_canonical_channel(agent, registry)
+    meta = _channel_meta(registry, ch)
+    if not meta or not meta.get("proxyShell"):
+        return False
+    family = agent.get("brainFamily")
+    if not family or family == "unknown":
+        return False
+    return family not in set(meta.get("nativeBrains") or [])
+
+
 def _niche_fit_score(registry, role, agent, cand_match=None, cand_index=None):
     spec = registry["roles"][role]
     complexity = spec.get("complexity", "low")
@@ -1160,7 +1290,11 @@ def _niche_fit_score(registry, role, agent, cand_match=None, cand_index=None):
         score = tier_save_bonus + eff_int * 2.0 + specialty_hits * 40.0
     else:
         trait_val = eff_tend.get(primary_trait, eff_int) if primary_trait else eff_int
-        score = eff_int * 6.5 + trait_val * 3.5 + specialty_hits * 145.0
+        score = eff_int * 6.5 + trait_val * 3.5 + specialty_hits * 175.0
+        # Prefer first-party native shells over third-party proxy shells for the same model family,
+        # without penalizing custom/unknown providers.
+        if _is_third_party_proxy_channel(agent, registry):
+            score -= 12.0
         # Agile medium niches (e.g. builder-fast) prefer qualified A/B agile models over S flagships
         # so frontier S-tier quota stays focused on high-complexity work.
         if spec.get("preferFastTier") and complexity == "medium" and agent.get("grade") in ("A", "B"):
@@ -1336,10 +1470,16 @@ def _format_target(
         "ratingSource": agent.get("ratingSource"),
         "maxComplexity": agent.get("maxComplexity"),
         "quotaStatus": agent.get("quotaStatus", "available"),
+        "webTool": agent.get("webTool", "unknown"),
         "nicheSource": source,
     }
     if fit_score is not None:
         result["fitScore"] = fit_score
+    wt_limited, wt_disc = web_tool_disclosure(spec, agent["providerInstanceId"], agent.get("webTool", "unknown"))
+    if wt_limited:
+        result["webToolLimited"] = True
+    if wt_disc:
+        result["webToolDisclosure"] = wt_disc
     if cand_match is None and source in {"dynamic_optimal", "below_floor_fallback", "same_brain_fallback"}:
         result["adapted"] = True
     if agent.get("adaptiveDemoted"):
@@ -1441,6 +1581,16 @@ def _match_substitute_entry(registry, role, sub, fleet, light=False):
             result["capabilityGrade"] = coord_unit.get("grade")
             result["intelligence"] = coord_unit.get("effectiveIntelligence")
             result["capabilityScore"] = coord_unit.get("effectiveIntelligence")
+            result["webTool"] = coord_unit.get("webTool", "unknown")
+            if spec.get("requiresWebTool") and coord_unit.get("webTool") not in ("native_deep", "native_search"):
+                result["webToolLimited"] = True
+                result["webToolDisclosure"] = (
+                    f"主控通道当前联网/深读工具状态为 {coord_unit.get('webTool', 'unknown')}（非原生全网深读工具链），"
+                    "关键一手原链请复核。"
+                )
+        elif spec.get("requiresWebTool"):
+            result["webTool"] = "unknown"
+            result["webToolLimited"] = True
         if not gate_ok:
             result["belowCapabilityFloor"] = True
             result["forcedBelowFloor"] = True
@@ -1531,7 +1681,7 @@ def _match_substitute_entry(registry, role, sub, fleet, light=False):
     return target
 
 
-def resolve_niche(registry, role, fleet, *, light=False):
+def resolve_niche(registry, role, fleet, *, light=False, ignore_preset_pin=False):
     """Resolve a single ecological niche against the live fleet, capability gates, and local_config."""
     from .transport_local import select_model
 
@@ -1581,9 +1731,22 @@ def resolve_niche(registry, role, fleet, *, light=False):
         return None, False
 
     coordinator = fleet["coordinator"]
+    candidate_agents = fleet["activeAgents"]
+    if not ignore_preset_pin and canonical in set(registry.get("presetOverriddenRoles") or ()):
+        preset_agents = [
+            a for a in candidate_agents
+            if any(_candidate_matches_agent(c, a, registry) for c in spec.get("candidates", []))
+        ]
+        # Honor preset-pinned candidate pools whenever at least one gate-passing preset candidate is active
+        # (matching CLI `registry.candidates()` identically); fall back to full fleet only when all preset
+        # candidates are unavailable or blocked.
+        preset_ok = [a for a in preset_agents if passes_niche_gate(registry, canonical, a, local_config=local_cfg)[0]]
+        if preset_ok:
+            candidate_agents = preset_agents
+
     scored = [
         (_score_agent_for_niche(registry, canonical, a, coordinator, local_cfg, fleet=fleet, light=light), a)
-        for a in fleet["activeAgents"]
+        for a in candidate_agents
     ]
     scored.sort(key=lambda item: item[0][0])
     (_, cand_match, cand_index, is_same_brain, gate_ok, gate_reason, fit), best = scored[0]
@@ -1947,6 +2110,8 @@ def _build_strategy(registry, fleet, summary, canonical_niche_map, task_type):
         t = canonical_niche_map.get(canonical_role(role))
         if t is None:
             return None
+        if optional and t.get("belowCapabilityFloor"):
+            return None
         if t.get("transport") == "coordinator-native":
             assigned = "coordinator-native"
         elif t.get("transport") == "local":
@@ -1962,7 +2127,9 @@ def _build_strategy(registry, fleet, summary, canonical_niche_map, task_type):
             "nicheSource": t.get("nicheSource"),
             "heterogeneous": t.get("heterogeneous"),
             "belowCapabilityFloor": bool(t.get("belowCapabilityFloor")),
-            "supportsFanOut": role not in {"advisor", "coordinator"},
+            "webTool": t.get("webTool"),
+            "webToolLimited": bool(t.get("webToolLimited")),
+            "supportsFanOut": role not in {"advisor", "coordinator"} and t.get("transport") != "coordinator-native",
             "optional": optional,
             "purpose": purpose,
         }
@@ -2019,12 +2186,91 @@ def _build_strategy(registry, fleet, summary, canonical_niche_map, task_type):
     elif task_type == "research":
         if hybrid_local:
             workflow.append(step("本地批量初筛降噪", "investigate", "local-worker", "对大批量文档/一手原文做零 Token 初筛", optional=True))
-        if archetype == "multi-specialist":
-            workflow.append(step("海外前沿与社媒侦察", "investigate", "scout-global", "拉取海外一手来源与动态", optional=True))
-            workflow.append(step("国内中文一手检索", "investigate", "scout-cn", "补齐国内社区与本土资料", optional=True))
-            workflow.append(step("工程/事实交叉取证", "investigate", "builder-fast", "验证关键数据与反例核查"))
+        res_t = canonical_niche_map.get("researcher")
+        res_present = res_t is not None
+        res_unverified = bool(res_t and res_t.get("coordinatorCapabilityUnverified"))
+        res_ok = res_present and not res_t.get("belowCapabilityFloor") and not res_unverified
+        res_web_deep = bool(res_t and res_t.get("webTool") == "native_deep" and not res_t.get("webToolLimited"))
+        res_web_search = bool(res_t and res_t.get("webTool") == "native_search" and not res_t.get("webToolLimited"))
+        res_is_coord = bool(res_t and res_t.get("transport") == "coordinator-native")
+
+        if res_ok:
+            if res_is_coord:
+                res_phase = (
+                    "主控原生全网深度调研" if res_web_deep
+                    else "主控原生实时联网调研" if res_web_search
+                    else "主控全网调研（联网工具受限/未验证）"
+                )
+                res_purpose = (
+                    "由主控原生联网与深读工具链直接承接核心深研，不额外派子代理"
+                    if res_web_deep
+                    else "由主控原生实时联网检索直接承接（偏实时检索而非全网长页深读，关键财报与深页原链请按需复核）"
+                    if res_web_search
+                    else "按本机配置由主控承接，但当前通道联网深读工具受限或未验证，关键一手原链请复核"
+                )
+            elif res_web_deep:
+                res_phase = "全网深度调研主力" if archetype == "multi-specialist" else "全网深度调研（可同厂牌并发多开）"
+                res_purpose = (
+                    "由当前高智力且具备原生联网深读工具链的模型承担核心深研（支持同厂牌多实例并发，不避让主控同脑）"
+                    if archetype == "multi-specialist"
+                    else "由当前高能力且具备原生联网深读工具链的模型按独立信源并发切分（不避让主控同厂牌），缺席专精侧翼由主力原生联网补齐"
+                )
+            elif res_web_search:
+                res_phase = "全网实时联网调研主力（偏实时检索）"
+                res_purpose = (
+                    "由当前高能力且具备原生实时联网检索的模型并发切分（支持同厂牌并发；偏实时检索而非全网长页深读，关键财报与深页原链请复核）"
+                )
+            else:
+                res_phase = "全网深度调研（联网工具受限兜底）"
+                res_purpose = (
+                    "当前设备无原生全网深读壳子，已降级由相对最强高能力模型承担（当前通道联网/深读工具受限或未验证，关键财报与原链请复核）"
+                )
+            workflow.append(step(res_phase, "investigate", "researcher", res_purpose))
+        elif res_present and res_unverified:
+            workflow.append(step(
+                "主控受控调研（能力与联网未验证）",
+                "investigate",
+                "researcher",
+                "已绑定主控承接，但当前主控模型能力与联网工具链均未验证，请小步检索并人工核验一手原链",
+            ))
         else:
-            workflow.append(step("多源并行取证", "investigate", "scanner", "按独立信源切分只读检索，缺席专精侦察位由主控原生联网补齐"))
+            # Prefer a gate-passing AND web-capable fallback role first so offline/local scanner never masks
+            # a qualified web-capable scout; only fall back to below-floor/offline roles if no executable option exists.
+            fallback_candidates = ("scanner", "scout-global", "scout-cn", "builder-fast")
+            fallback_role = next(
+                (
+                    r for r in fallback_candidates
+                    if r in canonical_niche_map
+                    and not canonical_niche_map[r].get("belowCapabilityFloor")
+                    and canonical_niche_map[r].get("webTool") != "disabled"
+                    and canonical_niche_map[r].get("transport") != "local"
+                ),
+                next(
+                    (r for r in fallback_candidates if r in canonical_niche_map and not canonical_niche_map[r].get("belowCapabilityFloor")),
+                    next((r for r in fallback_candidates if r in canonical_niche_map), None),
+                ),
+            )
+            if fallback_role:
+                workflow.append(step(
+                    "多源并行调研（受控降级）" if res_present else "多源并行取证",
+                    "investigate",
+                    fallback_role,
+                    "当前无达标高复杂调研主力，按独立信源切分只读检索并由人工核验关键结论"
+                    if res_present
+                    else "当前指定角色集不含高复杂调研主力，按已解析角色切分只读检索",
+                ))
+
+        if archetype == "multi-specialist":
+            workflow.append(step("海外实时社媒与动态侦察", "investigate", "scout-global", "拉取海外一手社媒、实时舆情与一线动态", optional=True))
+            workflow.append(step("国内中文社区一手检索", "investigate", "scout-cn", "补齐国内社区与中文一手资料", optional=True))
+            workflow.append(step("代码库与脚本交叉取证", "investigate", "builder-fast", "仅涉及源码核查、数据脚本验算或工程反例时拉起，不替代开放互联网市场调研", optional=True))
+        elif not res_present:
+            for extra_role, extra_phase, extra_desc in (
+                ("scout-global", "海外实时社媒与动态侦察", "拉取海外一手社媒、实时舆情与一线动态"),
+                ("scout-cn", "国内中文社区一手检索", "补齐国内社区与中文一手资料"),
+            ):
+                if extra_role in canonical_niche_map and not any(w and w["role"] == extra_role for w in workflow):
+                    workflow.append(step(extra_phase, "investigate", extra_role, extra_desc, optional=True))
     elif task_type == "writing":
         workflow.append(step("事实底账核对", "investigate", "scanner", "先核准一手事实与数据坐标", optional=True))
         workflow.append(step("高语感主笔精修成稿", "build", "writer", "由中文与规划能力最强的模型独立打磨结构与表达"))
@@ -2153,7 +2399,7 @@ def suggest_substitutes(registry, fleet, *, only_impacted=True):
                         blocked_reason = ex.get("excludedReason", "unavailable")
                         break
 
-        target, _ = resolve_niche(registry, role, clean_fleet)
+        target, _ = resolve_niche(registry, role, clean_fleet, ignore_preset_pin=True)
 
         if spec.get("fallbackToCoordinatorSearch") and (target is None or target.get("coordinatorSearchRecommended")):
             recommended = {"kind": "coordinator-native", "note": f"原生态位 {primary_label} 不可用（{blocked_reason}），由主控原生联网检索承接"}
@@ -2266,8 +2512,15 @@ def plan_collaboration(
     strategy = _build_strategy(registry, effective_fleet, summary, canonical_niche_map, inferred_type)
     suggestions = suggest_substitutes(registry, effective_fleet, only_impacted=True)
 
+    primary_steps = [w for w in strategy["recommendedWorkflow"] if not w.get("optional")]
+    has_executable_primary = any(
+        not w.get("belowCapabilityFloor")
+        and not (inferred_type == "research" and w.get("webTool") == "disabled" and w.get("role") != "local-worker")
+        for w in primary_steps
+    )
+    degraded_workflow = summary["archetype"] != "unavailable" and not has_executable_primary
     return {
-        "status": "DEGRADED_START" if missing else "READY",
+        "status": "DEGRADED_START" if (missing or degraded_workflow) else "READY",
         "benchmarkStatus": effective_fleet.get("benchmarkStatus"),
         "fleet": {
             "mode": effective_fleet["mode"],
@@ -2292,6 +2545,7 @@ def plan_collaboration(
                     "benchmarkDate": a.get("benchmarkDate", ""),
                     "runtimeHealth": a["runtimeHealth"],
                     "strengths": a["strengths"],
+                    "webTool": a.get("webTool", "unknown"),
                     "quotaStatus": a["quotaStatus"],
                     "favorite": a.get("favorite", False),
                     "adaptiveDemoted": a.get("adaptiveDemoted", False),

@@ -17,9 +17,15 @@ VALID_GRADES = ("S", "A", "B", "C")
 GRADE_RANK = {"C": 0, "B": 1, "A": 2, "S": 3}
 VALID_COMPLEXITIES = ("low", "medium", "high")
 COMPLEXITY_RANK = {"low": 0, "medium": 1, "high": 2}
-VALID_TENDENCIES = ("reasoning", "coding", "writing")
+VALID_TENDENCIES = ("reasoning", "coding", "writing", "search")
 VALID_DIMS = VALID_TENDENCIES
-_LEGACY_DIM_MAP = {"architecture": "reasoning", "coding": "coding", "writing": "writing"}
+_LEGACY_DIM_MAP = {
+    "architecture": "reasoning",
+    "coding": "coding",
+    "writing": "writing",
+    "research": "search",
+    "search": "search",
+}
 
 DEFAULT_ALIASES = {
     "agy": "antigravity",
@@ -140,38 +146,74 @@ def _normalize_tendencies_dict(raw, *, allow_legacy=False, allow_empty_legacy=Fa
     if not isinstance(raw, dict) or not raw:
         raise ValueError("Rating tendencies must be a nonempty object")
     out = {}
+    precedence = {}
     for k, val in raw.items():
         lk = str(k).strip().casefold()
-        if allow_legacy and lk in ("speed", "research"):
+        if allow_legacy and lk == "speed":
             continue
         mapped = _LEGACY_DIM_MAP.get(lk, lk) if allow_legacy else lk
         if mapped not in VALID_TENDENCIES:
             raise ValueError(f"Unknown capability tendency {k!r}; expected one of {VALID_TENDENCIES}")
         if type(val) not in (int, float) or not 0 <= val <= 100:
             raise ValueError(f"Capability tendency {mapped!r} must be between 0 and 100")
-        out[mapped] = int(val) if float(val).is_integer() else round(float(val), 1)
+        rank = 2 if lk == mapped else 1
+        if rank >= precedence.get(mapped, 0):
+            out[mapped] = int(val) if float(val).is_integer() else round(float(val), 1)
+            precedence[mapped] = rank
     if not out and not allow_empty_legacy:
         raise ValueError(f"Rating tendencies require at least one of {VALID_TENDENCIES}")
     return out
 
 
 def _sanitize_legacy_rating_entry(entry):
-    """Migrate v4.2 legacy `scores` (dropping deprecated speed/research or empty dicts) without crashing read_local_config."""
+    """Migrate v4.2 legacy `scores` field-by-field and normalize modern `tendencies` keys safely.
+
+    Precedence per dimension is strictly deterministic and order-independent:
+      modern `tendencies[dim]` > modern key `scores[dim]` > legacy alias (`scores.architecture`/`scores.research`).
+    Invalid individual legacy score fields (e.g. null) are skipped without discarding valid
+    constraints like `grade` or `maxComplexity`.
+    """
     if not isinstance(entry, dict):
         return None
     cleaned = dict(entry)
-    if "scores" in cleaned and cleaned["scores"] is not None:
-        raw_scores = cleaned["scores"]
-        if isinstance(raw_scores, dict) and not raw_scores:
-            cleaned.pop("scores", None)
-        else:
-            try:
-                migrated = _normalize_tendencies_dict(raw_scores, allow_legacy=True, allow_empty_legacy=True)
-            except ValueError:
-                return None
-            cleaned.pop("scores", None)
-            if migrated and "tendencies" not in cleaned:
-                cleaned["tendencies"] = migrated
+    merged_tend = {}
+    merged_prec = {}
+
+    raw_scores = cleaned.pop("scores", None)
+    if isinstance(raw_scores, dict):
+        for k, val in raw_scores.items():
+            lk = str(k).strip().casefold()
+            if lk == "speed":
+                continue
+            mapped = _LEGACY_DIM_MAP.get(lk, lk)
+            if mapped not in VALID_TENDENCIES:
+                continue
+            if type(val) not in (int, float) or not 0 <= val <= 100:
+                continue
+            rank = 2 if lk == mapped else 1
+            if rank >= merged_prec.get(mapped, 0):
+                merged_tend[mapped] = int(val) if float(val).is_integer() else round(float(val), 1)
+                merged_prec[mapped] = rank
+
+    raw_tend = cleaned.get("tendencies")
+    if isinstance(raw_tend, dict):
+        norm_modern = {}
+        for k, val in raw_tend.items():
+            lk = str(k).strip().casefold()
+            if lk not in VALID_TENDENCIES:
+                continue
+            if type(val) not in (int, float) or not 0 <= val <= 100:
+                continue
+            norm_modern[lk] = int(val) if float(val).is_integer() else round(float(val), 1)
+        merged_tend.update(norm_modern)
+    elif raw_tend is not None:
+        cleaned.pop("tendencies", None)
+
+    if merged_tend:
+        cleaned["tendencies"] = merged_tend
+    else:
+        cleaned.pop("tendencies", None)
+
     has_payload = any(cleaned.get(k) is not None for k in ("intelligence", "grade", "maxComplexity", "tendencies"))
     if not has_payload:
         return None
@@ -643,9 +685,12 @@ def set_model_rating(target, *, intelligence=None, grade=None, max_complexity=No
         entry["grade"] = str(grade).strip().upper()
     if max_complexity is not None:
         entry["maxComplexity"] = str(max_complexity).strip().casefold()
-    raw_tendencies = tendencies if tendencies is not None else scores
-    if raw_tendencies is not None:
-        entry["tendencies"] = _normalize_tendencies_dict(raw_tendencies)
+    if tendencies is not None and scores is not None:
+        raise ValueError("Specify either tendencies or legacy scores, not both")
+    if tendencies is not None:
+        entry["tendencies"] = _normalize_tendencies_dict(tendencies, allow_legacy=False)
+    elif scores is not None:
+        entry["tendencies"] = _normalize_tendencies_dict(scores, allow_legacy=True, allow_empty_legacy=False)
     if reason:
         entry["reason"] = str(reason).strip()
     _validate_rating_entry(entry)

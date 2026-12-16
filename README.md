@@ -1,14 +1,14 @@
-# aox · Agent Orchestration Matrix（v4.4.0）
+# aox · Agent Orchestration Matrix（v0.5.0）
 
 [![CI](https://github.com/larkinlai666-cmd/aox/actions/workflows/ci.yml/badge.svg)](https://github.com/larkinlai666-cmd/aox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**开源通用、跨设备自适应、基于外部权威评测源（智力 + 3 项能力倾向）与复杂度门禁的多模型弹性编排 Skill 与零依赖轻量引擎。**
+**开源通用、跨设备自适应、基于外部权威评测源（智力 + 4 项能力倾向）与复杂度门禁的多模型弹性编排 Skill 与零依赖轻量引擎。**
 *(Open-source, zero-dependency, fleet-adaptive multi-agent orchestration skill & CLI/ACP/local-HTTP engine powered by external benchmarks and strict complexity gates.)*
 
 `aox` 面向任意项目类型（软件研发、游戏设计与数值仿真、深度调研、写作汇报、知识工程）和任意设备算力格局：
-- **外部权威评测源（含模型 + CLI 壳子实操边界）+ 极简收敛打分 + 复杂度硬门禁**：拒绝低效自评测，也拒绝维护繁杂的吞吐/性价比参数；只从三个零 Key 官方一手权威源（**Epoch AI ECI** 纯模型客观智力底盘 + **LMArena 官方多赛道** + **Terminal-Bench 4.1.0「CLI Agent + 模型」组合实战**）按需拉取并缓存本机，收敛成**「1 个智力分 + 3 项能力倾向（`reasoning` / `coding` / `writing`）」**，其中工程 `coding` 优先匹配真实 `(CLI + Model)` 组合分，自动锚定当前前沿天花板定级（`S / A / B / C`）与复杂度准入（`high / medium / low`），让当前最优秀的模型承担最重要且最适合的工作，**能力一般的模型严格隔离在复杂工作之外**；
-- **按真实接入阵容求最优解，绝不刚性套公式，且模型选型与并发扇出正交**：自动盘点当前用户真实接入且有额度的 Agent 与高能力大脑家族数，动态生成最贴合的协作拓扑；并发总路数由物理独立子任务切片数决定（可按需突破 4 路，默认只读 10 路 / 写 6 路），**显式允许同厂牌同模型并发多开**并按接口额度状态自适应每通道并发保护；
+- **外部权威评测源（含模型 + CLI 壳子实操与联网工具链边界）+ 极简收敛打分 + 复杂度硬门禁**：拒绝低效自评测，也拒绝维护繁杂的吞吐/性价比参数；只从三个零 Key 官方一手权威源（**Epoch AI ECI** 纯模型客观智力底盘 + **LMArena 官方多赛道含 Search Arena** + **Terminal-Bench 4.1.0「CLI Agent + 模型」组合实战**）按需拉取并缓存本机，收敛成**「1 个智力分 + 4 项能力倾向（`reasoning` / `coding` / `writing` / `search`）」**，其中工程 `coding` 优先匹配真实 `(CLI + Model)` 组合分，全网调研 `search` 同时结合壳子原生搜索/网页深读工具链与第一方通道亲和，自动锚定当前前沿天花板定级（`S / A / B / C`）与复杂度准入（`high / medium / low`），让当前最优秀的模型与壳子承担最重要且最适合的工作，**能力一般的模型严格隔离在复杂工作之外**；
+- **按真实接入阵容求最优解，绝不刚性套公式，且模型选型与并发扇出正交**：自动盘点当前用户真实接入且有额度的 Agent 与高能力大脑家族数，动态生成最贴合的协作拓扑；并发总路数由物理独立子任务切片数决定（可按需突破 4 路，默认只读 10 路 / 写 6 路），**非审查类任务（调研/构建/写作）绝不刻意避让主控同厂牌、显式允许同厂牌同模型并发多开**并按接口额度状态自适应每通道并发保护；
 - **强 Agent 化约束 + 四大成熟桌面端一等公民**：云端调度成员统一通过成熟 Agent 壳子（原生 CLI 或标准 ACP，如 `OpenCode` / `DeepSeek Harness`）入列，`aox` 零云端密钥；除 T3 Code 外，开箱适配 **Codex / Antigravity / Claude Code / OpenCode** 四大成熟桌面端（自动分发技能目录、GUI 精简 `PATH` 兜底、宿主环境变量自动识别主控与 `run --plan -` 管道并发）；
 - **本机无额度配置 + 多模型壳子登记 + 能力校准 + 可替代生态位**：独立持久化本机 `local_config.json` 与 `benchmark_cache.json`（均不进 Git、不进云盘、升级与切换预设不丢失），精准记录哪些接口 `no_quota` / `limited` / `disabled`，通过 `config agent add` 一句话将 `OpenCode`/`dsh` 托管的纯模型接入调度，按需人工覆盖能力校准，并为受影响生态位设定有序替代者。
 
@@ -61,7 +61,7 @@ python -B -X utf8 engine/cli.py plan --task "核心系统架构设计与重构"
 python -B -X utf8 engine/cli.py plan --caps <caps.json> --task "核心代码实现与测试"
 
 # 4. 本机模型能力手动覆盖（最高优先级：新模型未上榜先升格 / 近期异常踢出复杂工作）
-python -B -X utf8 engine/cli.py config rate set <model_id> --intelligence 98 --tendencies reasoning=95,coding=99 --reason "新模型实测极强"
+python -B -X utf8 engine/cli.py config rate set <model_id> --intelligence 98 --tendencies reasoning=95,coding=99,search=96 --reason "新模型实测极强"
 python -B -X utf8 engine/cli.py config rate set <channel>/<model> --grade C --max-complexity low --reason "仅限轻检索"
 python -B -X utf8 engine/cli.py config rate clear <channel>/<model>
 
