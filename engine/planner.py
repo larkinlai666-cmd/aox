@@ -1,4 +1,5 @@
 """Dynamic fleet profiling, external benchmark capability assessment, complexity gates, and collaboration planning."""
+import math
 import os
 import re
 
@@ -23,7 +24,16 @@ from .local_config import (
     normalize_interface_key,
     read_local_config,
 )
-from .state import cooling, read_machine_profile, read_state
+from .state import (
+    active_cooldowns,
+    cooldown_entry,
+    cooling,
+    parse_retry_after_seconds,
+    read_machine_profile,
+    read_state,
+    record_outcome,
+    set_cooldown,
+)
 
 _UNSET = object()
 
@@ -456,6 +466,11 @@ def profile_model(
             and matched_rule.get("grade") == "C"
             and matched_rule.get("maxComplexity") == "low"
         )
+        designed_fast_tier = bool(
+            matched_rule
+            and not is_auto
+            and (matched_rule.get("tier") == "fast" or "fast" in (matched_rule.get("strengths") or ()))
+        )
         bm_aliases = registry.get("benchmarkAliases") or {}
         bm_slug, bm_rec = (
             (None, None)
@@ -495,6 +510,7 @@ def profile_model(
             base = {
                 "brainFamily": family,
                 "tier": tier,
+                "designedFastTier": designed_fast_tier,
                 "grade": grade,
                 "maxComplexity": max_complexity,
                 "intelligence": intelligence,
@@ -538,6 +554,7 @@ def profile_model(
             base = {
                 "brainFamily": family,
                 "tier": matched_rule.get("tier", "balanced"),
+                "designedFastTier": designed_fast_tier,
                 "grade": grade,
                 "maxComplexity": max_complexity,
                 "intelligence": intelligence,
@@ -563,6 +580,7 @@ def profile_model(
             base = {
                 "brainFamily": inferred_family,
                 "tier": "balanced",
+                "designedFastTier": False,
                 "grade": "B",
                 "maxComplexity": "medium",
                 "intelligence": intelligence,
@@ -704,11 +722,21 @@ def _is_online(row):
     )
 
 
-def _is_cooling_any(state, cli_id, provider_instance, model):
-    for ch in {cli_id, provider_instance}:
-        if ch and cooling({"cliId": ch, "model": model}, state):
-            entry = state.get("cooldowns", {}).get(f"{ch}/{model}", {})
-            return True, entry.get("reason", "cooldown")
+def _is_cooling_any(state, cli_id, provider_instance, model, *, registry=None, driver=None, brain_family=None, isolated_instance=False):
+    cand = {
+        "cliId": cli_id or provider_instance or "",
+        "providerInstanceId": provider_instance or cli_id or "",
+        "provider": provider_instance or cli_id or "",
+        "driverKind": driver or "",
+        "model": model,
+    }
+    if isolated_instance:
+        cand["isolatedInstance"] = True
+    if brain_family:
+        cand["brainFamily"] = brain_family
+    entry = cooldown_entry(cand, state, registry=registry)
+    if entry is not None:
+        return True, entry.get("reason", "cooldown")
     return False, None
 
 
@@ -857,6 +885,11 @@ def collect_fleet(
 
     if caps is not None:
         snapshot = _caps_object(caps)
+        driver_instance_counts = {}
+        for p in snapshot["providers"]:
+            p_drv = p.get("driverKind")
+            if p_drv and p_drv.casefold() not in {"acp", "acpregistry"} and p.get("canRunChildTask", True) and _is_online(p):
+                driver_instance_counts[p_drv.casefold()] = driver_instance_counts.get(p_drv.casefold(), 0) + 1
         for p in snapshot["providers"]:
             driver = p.get("driverKind")
             instance = p.get("providerInstanceId", driver)
@@ -940,7 +973,11 @@ def collect_fleet(
                     })
                     continue
 
-                is_cool, cool_reason = _is_cooling_any(state, cli, instance, model)
+                is_cool, cool_reason = _is_cooling_any(
+                    state, cli, instance, model,
+                    registry=registry, driver=driver, brain_family=unit.get("brainFamily"),
+                    isolated_instance=(driver_instance_counts.get(driver.casefold(), 0) > 1),
+                )
                 if is_cool:
                     excluded.append({
                         **unit,
@@ -1064,7 +1101,10 @@ def collect_fleet(
                     })
                     continue
 
-                is_cool, cool_reason = _is_cooling_any(state, cli_id, provider, model)
+                is_cool, cool_reason = _is_cooling_any(
+                    state, cli_id, provider, model,
+                    registry=registry, driver=driver, brain_family=unit.get("brainFamily"),
+                )
                 if is_cool:
                     excluded.append({
                         **unit,
@@ -1285,9 +1325,20 @@ def _niche_fit_score(registry, role, agent, cand_match=None, cand_index=None):
     specialty_hits = len((tags & SPECIALTY_TAGS) & agent_strengths)
 
     if complexity == "low":
-        # Low-complexity chores protect frontier S-tier models from waste when lighter models exist.
-        tier_save_bonus = {"C": 120.0, "B": 85.0, "A": 40.0, "S": 0.0}.get(agent.get("grade", "B"), 40.0)
+        # Low-complexity chores protect frontier S-tier models when explicitly designed fast/light tiers exist.
+        # Only models explicitly marked as fast-tier in modelProfiles (not derived from weak C grade or channel
+        # default tags) earn the lightweight save bonus; third-party proxy shells are penalized vs native channels.
+        grade = agent.get("grade", "B")
+        is_fast_light = bool(agent.get("designedFastTier"))
+        if grade == "C":
+            tier_save_bonus = 120.0 if is_fast_light else 0.0
+        elif grade == "B":
+            tier_save_bonus = 85.0 if is_fast_light else 20.0
+        else:
+            tier_save_bonus = {"A": 40.0, "S": 0.0}.get(grade, 40.0)
         score = tier_save_bonus + eff_int * 2.0 + specialty_hits * 40.0
+        if _is_third_party_proxy_channel(agent, registry):
+            score -= 60.0
     else:
         trait_val = eff_tend.get(primary_trait, eff_int) if primary_trait else eff_int
         score = eff_int * 6.5 + trait_val * 3.5 + specialty_hits * 175.0
@@ -1395,7 +1446,9 @@ def _primary_is_active(registry, role, fleet):
     )
     if q_status in BLOCKING_STATUSES:
         return False
-    is_cool, _ = _is_cooling_any(fleet["state"], primary["cliId"], primary["provider"], primary["model"])
+    is_cool, _ = _is_cooling_any(
+        fleet["state"], primary["cliId"], primary["provider"], primary["model"], registry=registry
+    )
     if is_cool:
         return False
     if any(_candidate_matches_agent(primary, ex, registry) for ex in fleet["excludedAgents"]):
@@ -2607,3 +2660,236 @@ def quota_impact_report(registry, interface_key, *, caps=None, host=None):
             "capabilityDelta": s["capabilityDelta"] if s else "",
         })
     return enriched
+
+
+VALID_FAILOVER_REASONS = frozenset({"quota", "transient", "timeout", "stalled"})
+_FAILOVER_SELECTOR_RE = re.compile(r"^[\w./:@*+-]+$")
+
+
+def plan_failover(
+    registry,
+    *,
+    failed,
+    reason="quota",
+    role=None,
+    roles=None,
+    caps=None,
+    discovered_clis=None,
+    local_models=None,
+    local_config=None,
+    host=None,
+    scope="auto",
+    seconds=None,
+    error_text="",
+    light=False,
+):
+    """Trip a scoped runtime cooldown for a failed interface and compute deterministic replacement targets."""
+    from .registry import _caps_object
+    from .transport_cli import error_kind
+
+    raw_failed = str(failed or "").strip()
+    if not raw_failed or not _FAILOVER_SELECTOR_RE.fullmatch(raw_failed) or ".." in raw_failed:
+        raise ValueError(f"Invalid failed interface selector: {failed!r}")
+    if "/" in raw_failed:
+        raw_ch, raw_model = raw_failed.split("/", 1)
+        raw_ch, raw_model = raw_ch.strip(), raw_model.strip()
+        if not raw_ch or not raw_model:
+            raise ValueError(f"Invalid failed interface selector: {failed!r}")
+    else:
+        raw_ch, raw_model = raw_failed, "*"
+
+    if "*" in raw_ch:
+        raise ValueError(f"Failover requires a concrete channel, not wildcard: {failed!r}")
+    canon_ch = canonical_channel(raw_ch, registry)
+    if not canon_ch or "*" in canon_ch:
+        raise ValueError(f"Failover requires a concrete channel, not wildcard: {failed!r}")
+
+    if reason not in VALID_FAILOVER_REASONS:
+        raise ValueError(f"Invalid failover reason {reason!r}; expected one of {sorted(VALID_FAILOVER_REASONS)}")
+
+    effective_reason = reason
+    matched_err_line = str(error_text or "")
+    if reason in ("timeout", "stalled") and error_text:
+        from .transport_cli import error_detail
+        detected, err_line, is_struct = error_detail(1, "", str(error_text), is_timeout=True)
+        if detected != "quota":
+            detected, err_line, is_struct = error_detail(1, str(error_text), "")
+        if detected == "quota" and is_struct:
+            effective_reason = "quota"
+            matched_err_line = err_line or matched_err_line
+    elif effective_reason == "quota" and error_text:
+        from .transport_cli import error_detail
+        _, err_line, _ = error_detail(1, str(error_text), "")
+        if err_line:
+            matched_err_line = err_line
+        elif "\n" in matched_err_line or len(matched_err_line) > 300:
+            matched_err_line = ""
+
+    if seconds is not None:
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or not 0 < seconds <= 86400:
+            raise ValueError("Failover cooldown seconds must be in (0, 86400]")
+        cool_secs = float(seconds)
+    else:
+        parsed_retry = parse_retry_after_seconds(matched_err_line) if effective_reason == "quota" and matched_err_line else None
+        if parsed_retry is not None:
+            cool_secs = float(parsed_retry)
+        else:
+            policy_key = "quota" if effective_reason == "quota" else "transient"
+            cool_secs = float(registry["policies"]["retryCooldownSeconds"][policy_key])
+
+    # Pre-validate caps, scope, target roles, and impacted roles BEFORE mutating state.json.
+    caps_obj = _caps_object(caps) if caps is not None else None
+
+    if scope is not None and scope != "auto":
+        from .state import VALID_COOLDOWN_SCOPES
+        if scope not in VALID_COOLDOWN_SCOPES:
+            raise ValueError(f"Invalid cooldown scope {scope!r}; expected one of {sorted(VALID_COOLDOWN_SCOPES)}")
+
+    requested_roles = []
+    if role:
+        requested_roles.append(canonical_role(role))
+    if roles:
+        requested_roles.extend(canonical_role(r) for r in roles)
+    for r in requested_roles:
+        if r not in registry["roles"]:
+            raise ValueError(f"Unknown role: {r}")
+
+    # Resolve driverKind for custom named T3 provider instances (e.g. codex_work with driverKind=codex).
+    matched_driver = None
+    if caps_obj is not None:
+        for p in caps_obj.get("providers", []):
+            if str(p.get("providerInstanceId") or "").casefold() == raw_ch.casefold():
+                matched_driver = p.get("driverKind")
+                break
+
+    if requested_roles:
+        target_roles = list(dict.fromkeys(requested_roles))
+    else:
+        impact_ch = canonical_channel(matched_driver, registry) if matched_driver else canon_ch
+        impact_selector = f"{impact_ch}/{raw_model}" if (raw_model != "*" and not raw_model.casefold().startswith("family:")) else f"{impact_ch}/*"
+        impacted_roles = [item["role"] for item in affected_niches(registry, impact_selector)]
+        core_roles = ["advisor", "builder-deep", "builder-fast", "reviewer-eng", "researcher", "writer", "scanner"]
+        target_roles = list(dict.fromkeys([*impacted_roles, *core_roles]))
+
+    cli_id = _infer_cli_for_provider(registry, raw_ch, raw_ch)
+    if cli_id not in {row["id"] for row in registry.get("cliCatalog", [])}:
+        cli_id = canon_ch or raw_ch
+    fam = (
+        raw_model.split(":", 1)[1].strip().casefold()
+        if raw_model.casefold().startswith("family:")
+        else (
+            infer_brain_family(raw_model, provider=None, driver=None, cli_id=None, registry=registry)
+            if raw_model != "*"
+            else None
+        )
+    )
+    if fam in {"unknown", "auto"}:
+        fam = None
+    failed_cand = {
+        "cliId": raw_ch if matched_driver and raw_ch.casefold() != matched_driver.casefold() else cli_id,
+        "provider": raw_ch,
+        "providerInstanceId": raw_ch,
+        **({"driverKind": matched_driver} if matched_driver else {}),
+        "model": raw_model,
+        **({"brainFamily": fam} if fam else {}),
+    }
+
+    cd_info = set_cooldown(
+        failed_cand,
+        effective_reason,
+        cool_secs,
+        registry=registry,
+        scope=scope,
+        note=str(error_text or "")[:200],
+    )
+    if raw_model != "*" and not raw_model.casefold().startswith("family:"):
+        record_outcome(f"{failed_cand['cliId']}/{raw_model}", False, 0, effective_reason)
+
+    updated_state = read_state()
+    fleet = with_effective_coordinator(
+        registry,
+        collect_fleet(
+            registry,
+            caps=caps,
+            discovered_clis=discovered_clis,
+            local_models=local_models,
+            state=updated_state,
+            local_config=local_config,
+            host=host,
+        ),
+        light=light,
+    )
+
+    replacements = {}
+    degraded_roles = []
+    missing_roles = []
+    for r in target_roles:
+        target, _ = resolve_niche(registry, r, fleet, light=light)
+        replacements[r] = target
+        if target is None:
+            missing_roles.append(r)
+        elif target.get("belowCapabilityFloor"):
+            degraded_roles.append(r)
+
+    strong_pool = [
+        {
+            "providerInstanceId": a.get("providerInstanceId"),
+            "cliId": a.get("cliId"),
+            "model": a.get("model"),
+            "brainFamily": a.get("brainFamily"),
+            "grade": a.get("grade"),
+            "intelligence": a.get("effectiveIntelligence"),
+            "inclination": a.get("inclination"),
+            "quotaStatus": a.get("quotaStatus"),
+        }
+        for a in sorted(
+            (u for u in fleet["activeAgents"] if not u.get("placeholder") and u.get("grade") in ("S", "A")),
+            key=lambda u: (-u.get("effectiveIntelligence", 0), u["key"]),
+        )
+    ]
+
+    eff_scope = cd_info["scope"]
+    if eff_scope == "channel":
+        guidance = (
+            f"已对通道 {canon_ch}/* 触发账号级熔断（冷却 {int(round(cool_secs))}s，原因：{effective_reason}）；"
+            "请立即对同批仍在运行或排队的同通道兄弟任务调用 task_cancel 止损，并直接按 replacements 重派至存活强核（优先主控多模型壳子麾下 S/A 强模）。"
+        )
+    elif eff_scope == "brainFamily":
+        guidance = (
+            f"已对 {canon_ch} 下的 {fam or '目标'} 模型家族触发熔断（冷却 {int(round(cool_secs))}s，原因：{effective_reason}），"
+            "同壳其他大脑家族（如 Gemini）不受影响；请取消同批未完成的同家族兄弟任务并按 replacements 重派。"
+        )
+    else:
+        guidance = (
+            f"已对单模型 {cli_id}/{raw_model} 写入冷却（{int(round(cool_secs))}s，原因：{effective_reason}）；"
+            "请按 replacements 重派失败分片。"
+        )
+
+    primary_replacement = replacements[target_roles[0]] if len(target_roles) == 1 else None
+    all_missing = all(replacements[r] is None for r in target_roles)
+    status = "DEGRADED" if (all_missing or (len(target_roles) == 1 and target_roles[0] in degraded_roles)) else "READY"
+
+    return {
+        "status": status,
+        "failed": {
+            "channel": raw_ch,
+            "canonicalChannel": canon_ch,
+            "cliId": cli_id,
+            "model": raw_model,
+            "brainFamily": fam,
+        },
+        "reason": reason,
+        "effectiveReason": effective_reason,
+        "effectiveScope": eff_scope,
+        "cooldownSeconds": int(round(cool_secs)),
+        "cooldownKeys": cd_info["keys"],
+        "cancelSameChannel": eff_scope in ("channel", "brainFamily"),
+        "cancelSameChannelGuidance": guidance,
+        "coordinator": fleet.get("coordinator"),
+        "primaryReplacement": primary_replacement,
+        "replacements": replacements,
+        "missingRoles": missing_roles,
+        "degradedRoles": degraded_roles,
+        "stillAvailableStrongPool": strong_pool,
+        "activeCooldowns": active_cooldowns(updated_state),
+    }

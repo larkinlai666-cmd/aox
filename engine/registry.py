@@ -422,7 +422,7 @@ def _expand_niche_substitutes_for_cli(
                 q_status, _, _ = interface_status(
                     local_cfg, provider=c["provider"], cli_id=c["cliId"], model=c["model"], registry=registry
                 )
-                if q_status in BLOCKING_STATUSES or cooling(c, state):
+                if q_status in BLOCKING_STATUSES or cooling(c, state, registry=registry):
                     continue
                 prof = profile_model(
                     registry, model=c["model"], provider=c["provider"], driver=catalog.get(c["cliId"], {}).get("kind"),
@@ -494,7 +494,11 @@ def _expand_niche_substitutes_for_cli(
             q_status, _, _ = interface_status(
                 local_cfg, provider=resolved_provider, cli_id=cli_id, model=resolved_model, registry=registry
             )
-            if q_status in BLOCKING_STATUSES or cooling({"cliId": cli_id, "model": resolved_model}, state):
+            if q_status in BLOCKING_STATUSES or cooling(
+                {"cliId": cli_id, "provider": resolved_provider, "model": resolved_model},
+                state,
+                registry=registry,
+            ):
                 continue
             prof = profile_model(
                 registry, model=resolved_model, provider=resolved_provider, cli_id=cli_id,
@@ -657,7 +661,7 @@ def candidates(registry, role, state, light=False, local_config=None, discovered
         q_status, _, _ = interface_status(
             local_cfg, provider=c["provider"], cli_id=c["cliId"], model=c["model"], registry=registry
         )
-        if q_status in BLOCKING_STATUSES or cooling(c, state):
+        if q_status in BLOCKING_STATUSES or cooling(c, state, registry=registry):
             continue
         drv = catalog_map.get(c["cliId"], {}).get("kind") or c["provider"]
         prof = profile_model(

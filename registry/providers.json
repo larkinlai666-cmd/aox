@@ -1,7 +1,7 @@
 {
   "schema": "aox-registry/4",
-  "version": "0.5.0",
-  "capabilityBaselineDate": "2026-12-16",
+  "version": "0.6.0",
+  "capabilityBaselineDate": "2026-12-20",
   "benchmarkBaselineSources": ["epoch-eci", "lmarena", "terminal-bench"],
   "benchmarkAliases": {
     "deepseek-flash": "deepseek-v4.1-flash"
@@ -17,84 +17,98 @@
       "nativeBrains": ["gemini"],
       "proxyShell": true,
       "webTool": "native_deep",
+      "quotaScope": "brainFamily",
       "strengths": ["reasoning", "planning", "writing", "search", "web-deep"]
     },
     "gemini": {
       "nativeBrains": ["gemini"],
       "proxyShell": false,
       "webTool": "native_deep",
+      "quotaScope": "channel",
       "strengths": ["reasoning", "planning", "fast", "search", "web-deep"]
     },
     "claude": {
       "nativeBrains": ["claude"],
       "proxyShell": false,
       "webTool": "native_deep",
+      "quotaScope": "channel",
       "strengths": ["reasoning", "architecture", "coding", "review", "writing", "search", "web-deep"]
     },
     "grok": {
       "nativeBrains": ["grok"],
       "proxyShell": false,
       "webTool": "native_deep",
+      "quotaScope": "channel",
       "strengths": ["search", "social", "web-deep", "redteam", "review"]
     },
     "kimi": {
       "nativeBrains": ["kimi"],
       "proxyShell": false,
       "webTool": "native_deep",
+      "quotaScope": "channel",
       "strengths": ["search", "cn", "web-deep", "coding"]
     },
     "codex": {
       "nativeBrains": ["openai"],
       "proxyShell": false,
       "webTool": "limited",
+      "quotaScope": "channel",
       "strengths": ["coding", "deep", "review"]
     },
     "cursor": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "limited",
+      "quotaScope": "model",
       "strengths": ["coding"]
     },
     "opencode": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "limited",
+      "quotaScope": "model",
       "strengths": ["coding", "reasoning", "web-deep"]
     },
     "dsh": {
       "nativeBrains": ["deepseek"],
       "proxyShell": true,
       "webTool": "unknown",
+      "quotaScope": "model",
       "strengths": ["coding", "reasoning", "cn"]
     },
     "deepseek": {
       "nativeBrains": ["deepseek"],
       "proxyShell": false,
       "webTool": "unknown",
+      "quotaScope": "model",
       "strengths": ["reasoning", "coding", "cn"]
     },
     "qwen": {
       "nativeBrains": ["qwen"],
       "proxyShell": false,
       "webTool": "unknown",
+      "quotaScope": "model",
       "strengths": ["coding", "cn", "fast"]
     },
     "codebuddy": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "unknown",
+      "quotaScope": "model",
       "strengths": ["coding", "reasoning"]
     },
     "hermes": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "unknown",
+      "quotaScope": "model",
       "strengths": ["coding", "reasoning"]
     },
     "pi": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "unknown",
+      "quotaScope": "model",
       "strengths": ["coding", "reasoning"]
     }
   },
@@ -390,7 +404,7 @@
         "writing": 64.6,
         "search": 74.1
       },
-      "strengths": ["search", "social", "redteam", "review", "coding"]
+      "strengths": ["search", "social", "redteam"]
     },
     {
       "match": "grok-",
@@ -405,7 +419,7 @@
         "writing": 74.5,
         "search": 87.0
       },
-      "strengths": ["search", "social", "redteam", "review", "fast"]
+      "strengths": ["search", "social", "redteam"]
     },
     {
       "match": "k3\\.1-pro-highspeed|highspeed",
@@ -829,6 +843,42 @@
         {
           "provider": "antigravity",
           "cliId": "antigravity",
+          "model": "claude-sonnet-5-5",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY-Claude Sonnet 5.5"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-hydrogen",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY Gemini 4 Hydrogen"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-carbon",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY Gemini 4 Carbon"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
           "model": "gemini-4-neon",
           "options": {
             "thought_level": "high"
@@ -889,11 +939,38 @@
         {
           "provider": "antigravity",
           "cliId": "antigravity",
+          "model": "claude-opus-5-5",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY-Claude Opus 5.5"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
           "model": "gemini-4-neon",
           "options": {
             "thought_level": "xhigh"
           },
+          "lightOptions": {
+            "thought_level": "high"
+          },
           "label": "AGY Gemini 4 Neon (XHigh)"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-carbon",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY Gemini 4 Carbon (High)"
         }
       ]
     },
@@ -915,6 +992,30 @@
             "thought_level": "medium"
           },
           "label": "AGY Gemini 4 Neon (High)"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-carbon",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY Gemini 4 Carbon (High)"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "claude-opus-5-5",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY-Claude Opus 5.5"
         },
         {
           "provider": "claudeAgent",
@@ -1232,6 +1333,18 @@
         {
           "provider": "antigravity",
           "cliId": "antigravity",
+          "model": "claude-opus-5-5",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY-Claude Opus 5.5"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
           "model": "gemini-4-neon",
           "options": {
             "thought_level": "xhigh"
@@ -1240,6 +1353,18 @@
             "thought_level": "high"
           },
           "label": "AGY Gemini 4 Neon (XHigh)"
+        },
+        {
+          "provider": "antigravity",
+          "cliId": "antigravity",
+          "model": "gemini-4-carbon",
+          "options": {
+            "thought_level": "high"
+          },
+          "lightOptions": {
+            "thought_level": "medium"
+          },
+          "label": "AGY Gemini 4 Carbon (High)"
         }
       ]
     },

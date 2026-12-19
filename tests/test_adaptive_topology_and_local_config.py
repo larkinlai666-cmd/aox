@@ -2440,5 +2440,485 @@ class TestV450SearchTendencyAndResearcherRouting(HostCliFixture):
         )
 
 
+class TestFailoverAndQuotaCircuitBreaker(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.reg = registry.load_registry()
+
+    def cli(self, *args, expect_ok=True):
+        res = run([*CLI, *args], cwd=self.folder)
+        if expect_ok:
+            self.assertEqual(res.returncode, 0, f"cmd={args} stderr={res.stderr} stdout={res.stdout}")
+            return json.loads(res.stdout)
+        self.assertNotEqual(res.returncode, 0, f"expected failure for {args}, got stdout={res.stdout}")
+        return res
+
+    def test_quota_scope_channel_vs_brain_family_and_retry_after_parser(self):
+        # 1. Retry-after duration parsing (multi-unit, Chinese, Retry-After header, bounds)
+        self.assertEqual(state.parse_retry_after_seconds("You've hit your usage limit. Try again in 2 hours 30 minutes."), 9000)
+        self.assertEqual(state.parse_retry_after_seconds("Rate limit exceeded, retry in 45 min."), 2700)
+        self.assertEqual(state.parse_retry_after_seconds("Retry-After: 180"), 180)
+        self.assertEqual(state.parse_retry_after_seconds("额度已耗尽，请 1 小时 15 分钟后重试"), 4500)
+        self.assertEqual(state.parse_retry_after_seconds("retry after 5 seconds"), 60)
+        self.assertEqual(state.parse_retry_after_seconds("try again in 100 hours"), 86400)
+        self.assertIsNone(state.parse_retry_after_seconds("HTTP 200 OK, everything works fine."))
+
+        # 2. Codex quotaScope == "channel": hitting quota on Astra immediately cools ALL Codex models
+        cd_codex = state.set_cooldown(
+            {"cliId": "codex", "provider": "codex", "model": "gpt-6.3-astra"},
+            "quota",
+            600,
+            registry=self.reg,
+        )
+        self.assertEqual(cd_codex["scope"], "channel")
+        self.assertIn("codex/*", cd_codex["keys"])
+        st = state.read_state()
+        self.assertTrue(state.cooling({"cliId": "codex", "model": "gpt-6.3-astra"}, st, registry=self.reg))
+        self.assertTrue(state.cooling({"cliId": "codex", "model": "gpt-6.2-astra"}, st, registry=self.reg))
+        self.assertTrue(state.cooling({"cliId": "codex", "model": "gpt-6.2-sol"}, st, registry=self.reg))
+        self.assertFalse(state.cooling({"cliId": "antigravity", "model": "gemini-4-neon"}, st, registry=self.reg))
+
+        # 3. Antigravity quotaScope == "brainFamily": Opus quota cools Claude family ONLY, Gemini stays live!
+        cd_agy = state.set_cooldown(
+            {"cliId": "antigravity", "provider": "antigravity", "model": "claude-opus-5-5"},
+            "quota",
+            600,
+            registry=self.reg,
+        )
+        self.assertEqual(cd_agy["scope"], "brainFamily")
+        self.assertIn("antigravity/family:claude", cd_agy["keys"])
+        st = state.read_state()
+        self.assertTrue(state.cooling({"cliId": "antigravity", "model": "claude-opus-5-5"}, st, registry=self.reg))
+        self.assertTrue(state.cooling({"cliId": "antigravity", "model": "claude-sonnet-5-5"}, st, registry=self.reg))
+        self.assertFalse(state.cooling({"cliId": "antigravity", "model": "gemini-4-neon"}, st, registry=self.reg))
+        self.assertFalse(state.cooling({"cliId": "antigravity", "model": "gemini-4-carbon"}, st, registry=self.reg))
+        self.assertFalse(state.cooling({"cliId": "antigravity", "model": "gemini-4-hydrogen"}, st, registry=self.reg))
+
+        # 4. Transient errors stay model-scoped (never trip whole Codex channel)
+        state.clear_cooldown(None, registry=self.reg)
+        cd_tr = state.set_cooldown(
+            {"cliId": "codex", "provider": "codex", "model": "gpt-6.3-astra"},
+            "transient",
+            120,
+            registry=self.reg,
+        )
+        self.assertEqual(cd_tr["scope"], "model")
+        st = state.read_state()
+        self.assertTrue(state.cooling({"cliId": "codex", "model": "gpt-6.3-astra"}, st, registry=self.reg))
+        self.assertFalse(state.cooling({"cliId": "codex", "model": "gpt-6.2-sol"}, st, registry=self.reg))
+
+        # 5. Channel alias parity across cursor/cursor-grok and kimi/kimi-code
+        state.set_cooldown({"cliId": "kimi-code", "model": "kimi-code/k3.1-pro"}, "quota", 300, registry=self.reg)
+        st = state.read_state()
+        self.assertTrue(state.cooling({"cliId": "kimi", "provider": "kimi", "model": "k3d1-agent"}, st, registry=self.reg))
+        state.clear_cooldown("kimi/*", registry=self.reg)
+        self.assertFalse(state.cooling({"cliId": "kimi", "provider": "kimi", "model": "k3d1-agent"}, state.read_state(), registry=self.reg))
+
+    def test_codex_quota_failover_routes_to_agy_strong_fleet_never_grok(self):
+        self.cli("preset", "apply", "agy-codex-opus")
+        # Fleet matching real T3 setup (AGY coordinator + Codex + Cursor Grok Build favorite + no Kimi)
+        caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True,
+                 "models": [{"id": "gpt-6.3-astra", "favorite": True}, {"id": "gpt-6.2-sol"}]},
+                {"providerInstanceId": "antigravity", "driverKind": "antigravity", "canRunChildTask": True,
+                 "models": [
+                     {"id": "gemini-4-neon", "favorite": True},
+                     {"id": "gemini-4-carbon"},
+                     {"id": "gemini-4-hydrogen"},
+                     {"id": "claude-opus-5-5"},
+                     {"id": "claude-sonnet-5-5"},
+                 ]},
+                {"providerInstanceId": "cursor", "driverKind": "cursor", "canRunChildTask": True,
+                 "models": [{"id": "default"}, {"id": "grok-4.7", "favorite": True}, {"id": "grok-4.6"}]},
+            ],
+        }
+        caps_path = dump(self.folder / "t3_caps.json", caps)
+
+        # 1. Codex hits usage limit mid-task -> aox failover trips codex/* and returns AGY S/A replacements
+        fo = self.cli(
+            "failover", "--failed", "codex/gpt-6.3-astra", "--reason", "quota",
+            "--caps", str(caps_path),
+            "--error-text", "You've hit your usage limit. Try again in 2 hours 30 minutes.",
+        )
+        self.assertEqual(fo["status"], "READY")
+        self.assertEqual(fo["effectiveScope"], "channel")
+        self.assertEqual(fo["cooldownSeconds"], 9000)
+        self.assertTrue(fo["cancelSameChannel"])
+        self.assertIn("codex/*", fo["cooldownKeys"])
+
+        reps = fo["replacements"]
+        for r in ("advisor", "reviewer-eng", "builder-deep", "builder-fast", "writer", "researcher", "scanner"):
+            self.assertIsNotNone(reps[r], f"missing replacement for {r}")
+            self.assertEqual(reps[r]["providerInstanceId"], "antigravity", f"{r} must use AGY, got {reps[r]}")
+            self.assertNotIn("grok", reps[r]["model"].casefold(), f"{r} must NEVER fall back to Grok")
+        # True cross-brain heterogeneity inside AGY shell: Opus (claude) != Neon (gemini)!
+        self.assertEqual(reps["reviewer-eng"]["model"], "claude-opus-5-5")
+        self.assertTrue(reps["reviewer-eng"]["heterogeneous"])
+        self.assertEqual(reps["advisor"]["model"], "claude-opus-5-5")
+        self.assertTrue(reps["advisor"]["heterogeneous"])
+        self.assertEqual(reps["builder-fast"]["model"], "claude-sonnet-5-5")
+        self.assertIn(reps["builder-deep"]["model"], {"gemini-4-neon", "claude-opus-5-5", "gemini-4-carbon"})
+
+        # 2. Subsequent `aox plan` on same machine automatically sees persisted codex/* cooldown!
+        p_after = self.cli("plan", "--caps", str(caps_path), "--task-type", "coding")
+        self.assertEqual(p_after["nicheMap"]["reviewer-eng"]["model"], "claude-opus-5-5")
+        self.assertEqual(p_after["nicheMap"]["builder-deep"]["providerInstanceId"], "antigravity")
+        self.assertEqual(p_after["nicheMap"]["scanner"]["providerInstanceId"], "antigravity")
+
+        # 3. Now AGY Claude Opus ALSO hits quota -> brainFamily cooldown blocks Opus & Sonnet, keeps ALL Gemini live!
+        fo2 = self.cli(
+            "failover", "--failed", "antigravity/claude-opus-5-5", "--reason", "quota",
+            "--role", "reviewer-eng", "--caps", str(caps_path),
+        )
+        self.assertEqual(fo2["effectiveScope"], "brainFamily")
+        self.assertIn("antigravity/family:claude", fo2["cooldownKeys"])
+        self.assertEqual(fo2["primaryReplacement"]["providerInstanceId"], "antigravity")
+        self.assertEqual(fo2["primaryReplacement"]["model"], "gemini-4-neon")
+        self.assertTrue(fo2["primaryReplacement"]["sameBrainFallback"])
+        surviving_models = {x["model"] for x in fo2["stillAvailableStrongPool"]}
+        self.assertNotIn("claude-opus-5-5", surviving_models)
+        self.assertNotIn("claude-sonnet-5-5", surviving_models)
+        self.assertTrue({"gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"} <= surviving_models)
+
+        # 4. Cooldown list & clear restore Codex cleanly
+        listed = self.cli("cooldown", "list")
+        self.assertIn("codex/*", listed["activeCooldowns"])
+        self.assertIn("antigravity/family:claude", listed["activeCooldowns"])
+        cleared = self.cli("cooldown", "clear", "codex/*")
+        self.assertIn("codex/*", cleared["removedKeys"])
+        self.assertNotIn("codex/*", cleared["remainingActive"])
+        self.assertIn("antigravity/family:claude", cleared["remainingActive"])
+        p_restored = self.cli("plan", "--caps", str(caps_path), "--roles", "builder-deep")
+        self.assertEqual(p_restored["nicheMap"]["builder-deep"]["providerInstanceId"], "codex")
+        self.cli("cooldown", "clear", "--all")
+        self.cli("preset", "clear")
+
+    def test_cli_dispatch_codex_quota_and_hung_timeout_failover_to_agy(self):
+        import subprocess as sp
+        from engine.modes import load_modes
+
+        self.cli("preset", "apply", "agy-codex-opus")
+        reg = registry.load_registry()
+        cards = load_modes(reg)
+        disc = {"codex": "/fake/codex", "antigravity": "/fake/agy"}
+
+        # Case A: Codex hits 5-hour usage limit on Astra -> trips codex/*, skips 6.2-astra & 6.2-sol, jumps straight to AGY!
+        calls = []
+        def fake_exec_quota(row, executable, target, folder, prompt, readonly, job):
+            calls.append((target["cliId"], target["model"]))
+            if target["cliId"] == "codex":
+                return {"exitCode": 1, "output": "", "stderr": "You've hit your 5-hour usage limit. Try again in 90 minutes."}
+            return {"exitCode": 0, "output": "AGY 接管成功", "stderr": ""}
+
+        ready = transport_cli.prepare({"mode": "review", "folder": str(self.folder), "prompt": "检查改动"}, reg, cards)
+        with patch.dict(os.environ, {"ANTIGRAVITY_AGENT": "1"}, clear=False):
+            with patch.object(transport_cli, "execute", side_effect=fake_exec_quota):
+                res = transport_cli.dispatch(ready, reg, disc, ready["owned"])
+        self.assertEqual(res["exitCode"], 0, res)
+        self.assertEqual(res["cliId"], "antigravity")
+        self.assertEqual(res["model"], "claude-opus-5-5")
+        # Only 1 codex attempt + 1 AGY attempt (ZERO wasted retries on codex/gpt-6.2-astra or gpt-6.2-sol!)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(calls[0][0], "codex")
+        self.assertEqual(calls[1], ("antigravity", "claude-opus-5-5"))
+        st = state.read_state()
+        self.assertIn("codex/*", st["cooldowns"])
+        rem = st["cooldowns"]["codex/*"]["expiresAt"] - time.time()
+        self.assertTrue(5300 <= rem <= 5450, f"expected ~5400s from '90 minutes', got {rem}")
+
+        # Case B: Codex prints usage limit AND hangs until TimeoutExpired -> reclassified as quota & trips codex/*!
+        state.clear_cooldown(None, registry=reg)
+        (state.state_dir() / "machine_profile.json").unlink(missing_ok=True)
+        calls.clear()
+        def fake_exec_hung_quota(row, executable, target, folder, prompt, readonly, job):
+            calls.append((target["cliId"], target["model"]))
+            if target["cliId"] == "codex":
+                raise sp.TimeoutExpired(
+                    cmd=["codex"], timeout=10,
+                    output=b"", stderr=b"Error: You've hit your usage limit; retrying...",
+                )
+            return {"exitCode": 0, "output": "AGY 从僵死配额接管成功", "stderr": ""}
+
+        with patch.dict(os.environ, {"ANTIGRAVITY_AGENT": "1"}, clear=False):
+            with patch.object(transport_cli, "execute", side_effect=fake_exec_hung_quota):
+                res_b = transport_cli.dispatch(ready, reg, disc, ready["owned"])
+        self.assertEqual(res_b["exitCode"], 0, res_b)
+        self.assertEqual(res_b["cliId"], "antigravity")
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(res_b["attempts"][0]["reason"], "quota")
+        self.assertIn("codex/*", state.read_state()["cooldowns"])
+
+        # Case C: Codex genuinely hangs with NO quota text -> skips sibling Codex models & fails over to AGY!
+        state.clear_cooldown(None, registry=reg)
+        (state.state_dir() / "machine_profile.json").unlink(missing_ok=True)
+        calls.clear()
+        def fake_exec_plain_timeout(row, executable, target, folder, prompt, readonly, job):
+            calls.append((target["cliId"], target["model"]))
+            if target["cliId"] == "codex":
+                raise sp.TimeoutExpired(cmd=["codex"], timeout=10, output=b"", stderr=b"")
+            return {"exitCode": 0, "output": "AGY 从普通超时接管成功", "stderr": ""}
+
+        with patch.dict(os.environ, {"ANTIGRAVITY_AGENT": "1"}, clear=False):
+            with patch.object(transport_cli, "execute", side_effect=fake_exec_plain_timeout):
+                res_c = transport_cli.dispatch(ready, reg, disc, ready["owned"])
+        self.assertEqual(res_c["exitCode"], 0, res_c)
+        self.assertEqual(res_c["cliId"], "antigravity")
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(res_c["attempts"][0]["reason"], "timeout")
+        # Plain timeout cools only the timed-out model, NOT the whole codex/* channel
+        self.assertNotIn("codex/*", state.read_state()["cooldowns"])
+        self.cli("preset", "clear")
+
+    def test_failover_transactional_validation_and_stalled_auto_upgrade(self):
+        # 1. Invalid inputs must NOT mutate state.json
+        state.clear_cooldown(None, registry=self.reg)
+        bad_caps = self.folder / "bad_caps.json"
+        bad_caps.write_text("{not valid json", encoding="utf-8")
+        self.cli("failover", "--failed", "codex/gpt-6.3-astra", "--caps", str(bad_caps), expect_ok=False)
+        self.cli("failover", "--failed", "codex/gpt-6.3-astra", "--role", "nonexistent-role", expect_ok=False)
+        self.cli("failover", "--failed", "codex/gpt-6.3-astra", "--seconds", "0", expect_ok=False)
+        self.cli("failover", "--failed", "codex/gpt-6.3-astra", "--seconds", "999999", expect_ok=False)
+        self.cli("failover", "--failed", "../escape", expect_ok=False)
+        self.assertEqual(state.active_cooldowns(), {})
+
+        # 2. Stalled reason + quota error-text auto-upgrades to quota + channel scope!
+        caps = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"providerInstanceId": "codex", "driverKind": "codex", "models": ["gpt-6.3-astra"]},
+                {"providerInstanceId": "antigravity", "driverKind": "antigravity", "models": ["gemini-4-neon", "claude-opus-5-5"]},
+            ],
+        }
+        caps_path = dump(self.folder / "stalled_caps.json", caps)
+        fo = self.cli(
+            "failover", "--failed", "codex/gpt-6.3-astra", "--reason", "stalled",
+            "--role", "builder-deep", "--caps", str(caps_path),
+            "--error-text", "Your weekly limit has been reached",
+        )
+        self.assertEqual(fo["effectiveReason"], "quota")
+        self.assertEqual(fo["effectiveScope"], "channel")
+        self.assertIn("codex/*", fo["cooldownKeys"])
+        self.assertEqual(fo["primaryReplacement"]["providerInstanceId"], "antigravity")
+
+        # 3. Direct cooldown set/clear with explicit family: selector
+        set_res = self.cli("cooldown", "set", "antigravity/family:claude", "--seconds", "300")
+        self.assertEqual(set_res["scope"], "brainFamily")
+        self.assertIn("antigravity/family:claude", set_res["activeCooldowns"])
+        clr_res = self.cli("cooldown", "clear", "antigravity/family:claude")
+        self.assertIn("antigravity/family:claude", clr_res["removedKeys"])
+        self.cli("cooldown", "clear", "--all")
+
+    def test_v060_opus_review_hardening_all_guards(self):
+        import subprocess as sp
+        from engine.modes import load_modes
+
+        # H1-a: code=0 answers discussing quota/limits & multi-line prompt injections must NEVER be misclassified
+        for prose in (
+            "Once you hit the 5-hour limit, Claude Pro usage resets automatically.",
+            "we reached the weekly limit check branch correctly",
+            "what happens when credit balance is too low?",
+            "该接口次数达上限时返回 429，已有单测覆盖。",
+            "Summary of audited doc:\n\nQuoted text: Your quota has been exceeded. Try again in 24 hours.",
+            '{"error": "missing quota field in config"}',
+            '{"error": "line 429 parse"}',
+            '{"error": "grep: quota.txt: No such file"}',
+        ):
+            self.assertIsNone(transport_cli.error_kind(0, prose), f"false quota on code=0 prose: {prose!r}")
+
+        # H1-1 & H1-2 (Round-2): Bare number 429 without HTTP context must NOT trigger structured quota;
+        # and exitCode=0 JSON quota envelope must stay structured=False (single-model scope only).
+        for non_quota_err in (
+            "Fatal: build failed, 429 tests passed, 3 failed",
+            "Error: SyntaxError at line 429 in foo.py",
+            "Exception: failed to parse config at offset 429",
+            "status code 500: internal error id 429",
+            "Error: unexpected EOF at line 429",
+        ):
+            kind_e, _, struct_e = transport_cli.error_detail(1, "", non_quota_err)
+            self.assertFalse(kind_e == "quota" and struct_e, f"false structured quota on: {non_quota_err!r}")
+            kind_t, _, struct_t = transport_cli.error_detail(1, "", non_quota_err, is_timeout=True)
+            self.assertIsNone(kind_t, f"false timeout quota on: {non_quota_err!r}")
+        jkind, _, jstruct = transport_cli.error_detail(0, '{"error":{"message":"rate limit exceeded","code":429}}')
+        self.assertEqual(jkind, "quota")
+        self.assertFalse(jstruct)
+
+        # H1-b: TimeoutExpired with tool stdout/stderr mentioning 'quota' stays plain timeout (NOT codex/* circuit break!)
+        reg = registry.load_registry()
+        cards = load_modes(reg)
+        disc = {"codex": "/fake/codex", "antigravity": "/fake/agy"}
+        ready_rev = transport_cli.prepare({"mode": "review", "folder": str(self.folder), "prompt": "audit"}, reg, cards)
+        state.clear_cooldown(None, registry=reg)
+        (state.state_dir() / "machine_profile.json").unlink(missing_ok=True)
+        def fake_tool_timeout(row, executable, target, folder, prompt, readonly, job):
+            if target["cliId"] == "codex":
+                raise sp.TimeoutExpired(
+                    cmd=["codex"], timeout=10, output=b"",
+                    stderr=b"Running tool: rg -n quota engine/\nint(reason == 'quota')\n",
+                )
+            return {"exitCode": 0, "output": "ok", "stderr": ""}
+        with patch.dict(os.environ, {"ANTIGRAVITY_AGENT": "1"}, clear=False):
+            with patch.object(transport_cli, "execute", side_effect=fake_tool_timeout):
+                res_t = transport_cli.dispatch(ready_rev, reg, disc, ready_rev["owned"])
+        self.assertEqual(res_t["exitCode"], 0)
+        self.assertEqual(res_t["attempts"][0]["reason"], "timeout")
+        self.assertNotIn("codex/*", state.read_state()["cooldowns"])
+
+        # H1-c: Unstructured non-zero quota + prose "resets in 24 hours" -> model scope only & default duration (not 86400s)
+        state.clear_cooldown(None, registry=reg)
+        (state.state_dir() / "machine_profile.json").unlink(missing_ok=True)
+        def fake_unstruct_err(row, executable, target, folder, prompt, readonly, job):
+            if target["cliId"] == "codex":
+                return {
+                    "exitCode": 1,
+                    "output": "the benchmark cache resets in 24 hours\nscript failed checking quota flag",
+                    "stderr": "",
+                }
+            return {"exitCode": 0, "output": "ok", "stderr": ""}
+        with patch.dict(os.environ, {"ANTIGRAVITY_AGENT": "1"}, clear=False):
+            with patch.object(transport_cli, "execute", side_effect=fake_unstruct_err):
+                res_u = transport_cli.dispatch(ready_rev, reg, disc, ready_rev["owned"])
+        self.assertEqual(res_u["exitCode"], 0)
+        self.assertEqual(res_u["attempts"][0]["cooldownScope"], "model")
+        self.assertNotIn("codex/*", state.read_state()["cooldowns"])
+        cd_entry = state.read_state()["cooldowns"]["codex/gpt-6.3-astra"]
+        self.assertLess(cd_entry["expiresAt"] - time.time(), 20000)
+
+        # M1: Wildcard channels '*' and '*/model' rejected BEFORE any state or metrics mutation
+        state.clear_cooldown(None, registry=reg)
+        (state.state_dir() / "machine_profile.json").unlink(missing_ok=True)
+        self.cli("failover", "--failed", "*", expect_ok=False)
+        self.cli("failover", "--failed", "*", "--role", "builder-deep", expect_ok=False)
+        self.cli("failover", "--failed", "*/gpt-6.3-astra", "--role", "builder-deep", expect_ok=False)
+        self.cli("cooldown", "set", "*", expect_ok=False)
+        self.cli("cooldown", "set", "*/gpt-6.3-astra", expect_ok=False)
+        self.cli("cooldown", "set", "codex/*", "--scope", "model", expect_ok=False)
+        self.assertEqual(state.active_cooldowns(), {})
+        self.assertEqual(state.read_machine_profile()["metrics"], {})
+
+        # M2 & L5: Weak C (via benchmark or gemini channel default fast tag) and non-fast B (grok-4.7)
+        # must NOT outscore native A/B/S models on scanner!
+        bm_snap = {
+            "schema": benchmarks.SCHEMA,
+            "fetchedAt": int(time.time()),
+            "ttlDays": 7,
+            "sources": {"epoch-eci": {"ok": True}, "lmarena": {"ok": True}},
+            "models": {
+                "weak-c-model": {
+                    "displayName": "Weak C", "intelligence": 65.0, "grade": "C", "maxComplexity": "low",
+                    "tendencies": {"reasoning": 65.0, "coding": 65.0, "writing": 65.0, "search": 65.0},
+                    "inclination": ["balanced"], "measuredTraits": ["reasoning", "coding", "writing"], "sources": ["lmarena"],
+                },
+                "gemini-weak-c": {
+                    "displayName": "Gemini Weak C", "intelligence": 65.0, "grade": "C", "maxComplexity": "low",
+                    "tendencies": {"reasoning": 65.0, "coding": 65.0, "writing": 65.0, "search": 65.0},
+                    "inclination": ["balanced"], "measuredTraits": ["reasoning", "coding", "writing"], "sources": ["lmarena"],
+                },
+            },
+            "agentModels": {},
+        }
+        caps_m2 = {
+            "providers": [
+                {"providerInstanceId": "acme", "driverKind": "acme", "models": ["weak-c-model"]},
+                {"providerInstanceId": "gemini", "driverKind": "gemini", "models": ["gemini-weak-c"]},
+                {"providerInstanceId": "codex", "driverKind": "codex", "models": ["gpt-6.2-sol"]},
+            ]
+        }
+        with patch.object(benchmarks, "read_benchmark_cache", return_value=bm_snap):
+            p_m2 = planner.plan_collaboration(reg, caps=caps_m2, local_models=[], roles=["scanner"])
+        self.assertEqual(p_m2["nicheMap"]["scanner"]["model"], "gpt-6.2-sol")
+
+        # L5: Non-fast B-grade grok-4.7 must NOT beat antigravity/gemini-4-carbon on scanner
+        caps_l5 = {
+            "providers": [
+                {"providerInstanceId": "grok", "driverKind": "grok", "models": ["grok-4.7"]},
+                {"providerInstanceId": "antigravity", "driverKind": "antigravity", "models": ["gemini-4-carbon"]},
+            ]
+        }
+        p_l5 = planner.plan_collaboration(reg, caps=caps_l5, local_models=[], roles=["scanner"])
+        self.assertEqual(p_l5["nicheMap"]["scanner"]["model"], "gemini-4-carbon")
+
+        # M3: Explicit --cli write job that modifies owned file before TimeoutExpired MUST set recoveryRequired=True
+        owned_file = self.folder / "owned_m3.txt"
+        owned_file.write_text("before", encoding="utf-8")
+        ready_w = transport_cli.prepare(
+            {"mode": "build", "folder": str(self.folder), "prompt": "edit", "cli": "codex", "writePaths": ["owned_m3.txt"]},
+            reg, cards,
+        )
+        def fake_dirty_timeout(row, executable, target, folder, prompt, readonly, job):
+            owned_file.write_text("half-written", encoding="utf-8")
+            raise sp.TimeoutExpired(cmd=["codex"], timeout=1, output=b"", stderr=b"")
+        with patch.object(transport_cli, "execute", side_effect=fake_dirty_timeout):
+            res_w = transport_cli.dispatch(ready_w, reg, disc, ready_w["owned"])
+        self.assertEqual(res_w["reason"], "timeout")
+        self.assertTrue(res_w.get("recoveryRequired"), res_w)
+
+        # L1: finditer & compact 1h30m retry-after parsing
+        self.assertEqual(state.parse_retry_after_seconds("Please wait in line... try again in 5 minutes"), 300)
+        self.assertEqual(state.parse_retry_after_seconds("请稍后重试。5分钟后重试"), 300)
+        self.assertEqual(state.parse_retry_after_seconds("try again in 1h30m"), 5400)
+
+        # L2: Custom named T3 instance codex_work isolated from default codex/* AND inherits channel quotaScope
+        state.clear_cooldown(None, registry=reg)
+        caps_l2 = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"providerInstanceId": "codex", "driverKind": "codex", "models": ["gpt-6.3-astra"]},
+                {"providerInstanceId": "codex_work", "driverKind": "codex", "models": ["gpt-6.3-astra", "gpt-6.2-sol"]},
+                {"providerInstanceId": "antigravity", "driverKind": "antigravity", "models": ["gemini-4-neon"]},
+            ],
+        }
+        caps_l2_path = dump(self.folder / "l2_caps.json", caps_l2)
+        fo_l2 = self.cli(
+            "failover", "--failed", "codex_work/gpt-6.3-astra", "--reason", "quota",
+            "--role", "builder-deep", "--caps", str(caps_l2_path),
+        )
+        self.assertEqual(fo_l2["effectiveScope"], "channel")
+        self.assertTrue(fo_l2["cancelSameChannel"])
+        self.assertIn("codex_work/*", fo_l2["cooldownKeys"])
+        # Default personal `codex` account must remain completely unaffected and pick up builder-deep!
+        self.assertEqual(fo_l2["primaryReplacement"]["providerInstanceId"], "codex")
+        self.assertTrue(state.cooling(
+            {"providerInstanceId": "codex_work", "driverKind": "codex", "cliId": "codex", "model": "gpt-6.2-sol", "isolatedInstance": True},
+            state.read_state(), registry=reg,
+        ))
+        self.assertFalse(state.cooling(
+            {"providerInstanceId": "codex", "driverKind": "codex", "cliId": "codex", "model": "gpt-6.3-astra", "isolatedInstance": True},
+            state.read_state(), registry=reg,
+        ))
+        # Reverse check: cooling default `codex/*` leaves `codex_work` active in multi-account T3 plan!
+        state.clear_cooldown(None, registry=reg)
+        fo_l2_rev = self.cli(
+            "failover", "--failed", "codex/gpt-6.3-astra", "--reason", "quota",
+            "--role", "builder-deep", "--caps", str(caps_l2_path),
+        )
+        self.assertEqual(fo_l2_rev["primaryReplacement"]["providerInstanceId"], "codex_work")
+
+        # L3: Unknown model on antigravity (e.g. glm-4.6) must NOT fall back to family:gemini and kill Gemini models
+        state.clear_cooldown(None, registry=reg)
+        caps_l3 = {
+            "inheritedProviderInstanceId": "antigravity",
+            "inheritedModel": "gemini-4-neon",
+            "providers": [
+                {"providerInstanceId": "antigravity", "driverKind": "antigravity", "models": ["glm-4.6", "gemini-4-neon"]},
+            ],
+        }
+        caps_l3_path = dump(self.folder / "l3_caps.json", caps_l3)
+        fo_l3 = self.cli(
+            "failover", "--failed", "antigravity/glm-4.6", "--reason", "quota",
+            "--role", "builder-deep", "--caps", str(caps_l3_path),
+        )
+        self.assertEqual(fo_l3["effectiveScope"], "model")
+        self.assertNotIn("antigravity/family:gemini", fo_l3["cooldownKeys"])
+        self.assertEqual(fo_l3["primaryReplacement"]["model"], "gemini-4-neon")
+        self.cli("cooldown", "clear", "--all")
+
+
+
+
 
 

@@ -21,7 +21,15 @@ from engine import ROOT, benchmarks, guardrails, local_config, planner, sync
 from engine.modes import load_modes
 from engine.project_profile import MACHINE_PATH
 from engine.registry import apply_preset, clear_preset, discover_clis, list_presets, load_registry, resolve, show_preset
-from engine.state import read_state, record_observation, state_dir, update_state
+from engine.state import (
+    active_cooldowns,
+    clear_cooldown,
+    read_state,
+    record_observation,
+    set_cooldown,
+    state_dir,
+    update_state,
+)
 from engine import transport_local
 from engine.transport_cli import run_job, run_plan
 
@@ -185,6 +193,30 @@ def parser():
     plan.add_argument("--task-type", choices=("general", "architecture", "coding", "research", "writing", "review", "bulk"))
     plan.add_argument("--roles", help="Comma-separated ecological niches to resolve")
     plan.add_argument("--light", action="store_true")
+
+    fo = sub.add_parser("failover", description="Trip scoped cooldown for a failed/exhausted interface and compute immediate strong replacements.")
+    fo.add_argument("--failed", required=True, help="Failed interface selector, e.g. codex/gpt-6.3-astra, codex/*, or antigravity/claude-opus-5-5")
+    fo.add_argument("--reason", choices=("quota", "transient", "timeout", "stalled"), default="quota")
+    fo.add_argument("--role", help="Single impacted ecological niche to replace")
+    fo.add_argument("--roles", help="Comma-separated impacted ecological niches to replace")
+    fo.add_argument("--caps", "--input", dest="caps", help="Optional T3 capabilities JSON file, or - for stdin")
+    fo.add_argument("--host", help="Optional current coordinator host (e.g. antigravity/gemini-4-neon)")
+    fo.add_argument("--scope", choices=("auto", "channel", "brainFamily", "model"), default="auto")
+    fo.add_argument("--seconds", type=float, help="Optional explicit cooldown duration in seconds (1..86400)")
+    fo.add_argument("--error-text", default="", help="Optional provider error text for retry-after parsing and quota auto-detection")
+    fo.add_argument("--light", action="store_true")
+
+    cd = sub.add_parser("cooldown").add_subparsers(dest="action", required=True)
+    cd.add_parser("list")
+    cdset = cd.add_parser("set")
+    cdset.add_argument("target", help="Interface selector, e.g. codex/*, codex/gpt-6.3-astra, or antigravity/family:claude")
+    cdset.add_argument("--reason", choices=("quota", "transient", "timeout", "stalled"), default="quota")
+    cdset.add_argument("--scope", choices=("auto", "channel", "brainFamily", "model"), default="auto")
+    cdset.add_argument("--seconds", type=float, help="Optional explicit cooldown duration in seconds (1..86400)")
+    cdset.add_argument("--note", default="")
+    cdclr = cd.add_parser("clear")
+    cdclr.add_argument("target", nargs="?", help="Selector to clear (e.g. codex/*, antigravity/family:claude), omit with --all to clear everything")
+    cdclr.add_argument("--all", action="store_true", dest="clear_all")
 
     local = sub.add_parser("local").add_subparsers(dest="action", required=True)
     local.add_parser("probe")
@@ -484,6 +516,53 @@ def main(argv=None):
                 task_type=args.task_type,
                 light=args.light,
             )
+        elif name == "failover":
+            reg = load_registry()
+            caps_raw = read_input(args.caps) if args.caps else None
+            roles = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else None
+            result = planner.plan_failover(
+                reg,
+                failed=args.failed,
+                reason=args.reason,
+                role=args.role,
+                roles=roles,
+                caps=caps_raw,
+                host=args.host,
+                scope=args.scope,
+                seconds=args.seconds,
+                error_text=args.error_text,
+                light=args.light,
+            )
+        elif name == "cooldown":
+            reg = load_registry()
+            if args.action == "list":
+                result = {"activeCooldowns": active_cooldowns()}
+            elif args.action == "clear":
+                if not args.target and not args.clear_all:
+                    p.error("cooldown clear requires a target selector or --all")
+                result = clear_cooldown(None if args.clear_all else args.target, registry=reg)
+            else:
+                raw_t = str(args.target or "").strip()
+                if not raw_t or not re.fullmatch(r"[\w./:@*+-]+", raw_t) or ".." in raw_t:
+                    raise ValueError(f"Invalid cooldown target: {args.target!r}")
+                ch, model = raw_t.split("/", 1) if "/" in raw_t else (raw_t, "*")
+                if not ch.strip() or not model.strip() or "*" in ch.strip():
+                    raise ValueError(f"Invalid cooldown target: {args.target!r}")
+                if args.seconds is not None:
+                    if not (0 < args.seconds <= 86400):
+                        raise ValueError("Cooldown seconds must be in (0, 86400]")
+                    secs = float(args.seconds)
+                else:
+                    secs = float(reg["policies"]["retryCooldownSeconds"]["quota" if args.reason == "quota" else "transient"])
+                cd_res = set_cooldown(
+                    {"cliId": ch.strip(), "provider": ch.strip(), "model": model.strip()},
+                    args.reason,
+                    secs,
+                    registry=reg,
+                    scope=args.scope,
+                    note=args.note,
+                )
+                result = {**cd_res, "activeCooldowns": active_cooldowns()}
         elif name == "local":
             reg = load_registry()
             if args.action == "batch":

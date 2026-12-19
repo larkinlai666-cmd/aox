@@ -1,4 +1,4 @@
-# aox · Agent Orchestration Matrix（v0.5.0）
+# aox · Agent Orchestration Matrix（v0.6.0）
 
 [![CI](https://github.com/larkinlai666-cmd/aox/actions/workflows/ci.yml/badge.svg)](https://github.com/larkinlai666-cmd/aox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -8,7 +8,7 @@
 
 `aox` 面向任意项目类型（软件研发、游戏设计与数值仿真、深度调研、写作汇报、知识工程）和任意设备算力格局：
 - **外部权威评测源（含模型 + CLI 壳子实操与联网工具链边界）+ 极简收敛打分 + 复杂度硬门禁**：拒绝低效自评测，也拒绝维护繁杂的吞吐/性价比参数；只从三个零 Key 官方一手权威源（**Epoch AI ECI** 纯模型客观智力底盘 + **LMArena 官方多赛道含 Search Arena** + **Terminal-Bench 4.1.0「CLI Agent + 模型」组合实战**）按需拉取并缓存本机，收敛成**「1 个智力分 + 4 项能力倾向（`reasoning` / `coding` / `writing` / `search`）」**，其中工程 `coding` 优先匹配真实 `(CLI + Model)` 组合分，全网调研 `search` 同时结合壳子原生搜索/网页深读工具链与第一方通道亲和，自动锚定当前前沿天花板定级（`S / A / B / C`）与复杂度准入（`high / medium / low`），让当前最优秀的模型与壳子承担最重要且最适合的工作，**能力一般的模型严格隔离在复杂工作之外**；
-- **按真实接入阵容求最优解，绝不刚性套公式，且模型选型与并发扇出正交**：自动盘点当前用户真实接入且有额度的 Agent 与高能力大脑家族数，动态生成最贴合的协作拓扑；并发总路数由物理独立子任务切片数决定（可按需突破 4 路，默认只读 10 路 / 写 6 路），**非审查类任务（调研/构建/写作）绝不刻意避让主控同厂牌、显式允许同厂牌同模型并发多开**并按接口额度状态自适应每通道并发保护；
+- **按真实接入阵容求最优解，区分大脑家族与壳子通道，支持按配额域分级熔断与热故障转移**：自动盘点当前用户真实接入且有额度的 Agent 与高能力大脑家族数，动态生成最贴合的协作拓扑；明确**同壳异脑 ≠ 同脑**（多模型托管壳子内不同大脑家族之间即为真异源）；并发总路数由物理独立子任务切片数决定（可按需突破 4 路，默认只读 10 路 / 写 6 路），**非审查类任务显式允许同厂牌同模型并发多开**；运行中任一主力通道触发额度耗尽或超时，按通道 `quotaScope`（共享订阅账号触发 `channel/*` 全通道熔断，多模型独立配额壳子触发 `channel/family:<family>` 家族级熔断）自动切换至存活满血 `S / A` 强核，绝不连环撞死同账号兄弟模型或跨梯队降级至弱通道；
 - **强 Agent 化约束 + 四大成熟桌面端一等公民**：云端调度成员统一通过成熟 Agent 壳子（原生 CLI 或标准 ACP，如 `OpenCode` / `DeepSeek Harness`）入列，`aox` 零云端密钥；除 T3 Code 外，开箱适配 **Codex / Antigravity / Claude Code / OpenCode** 四大成熟桌面端（自动分发技能目录、GUI 精简 `PATH` 兜底、宿主环境变量自动识别主控与 `run --plan -` 管道并发）；
 - **本机无额度配置 + 多模型壳子登记 + 能力校准 + 可替代生态位**：独立持久化本机 `local_config.json` 与 `benchmark_cache.json`（均不进 Git、不进云盘、升级与切换预设不丢失），精准记录哪些接口 `no_quota` / `limited` / `disabled`，通过 `config agent add` 一句话将 `OpenCode`/`dsh` 托管的纯模型接入调度，按需人工覆盖能力校准，并为受影响生态位设定有序替代者。
 
@@ -56,9 +56,12 @@ python -B -X utf8 engine/cli.py bench show <channel>/<model>
 python -B -X utf8 engine/cli.py assess
 python -B -X utf8 engine/cli.py assess --caps <caps.json>
 
-# 3. 按当前接入的 Agent 与能力分层推演多 Agent 协作最优解
+# 3. 按当前接入的 Agent 与能力分层推演多 Agent 协作最优解，以及运行期额尽一键热故障转移
 python -B -X utf8 engine/cli.py plan --task "核心系统架构设计与重构"
 python -B -X utf8 engine/cli.py plan --caps <caps.json> --task "核心代码实现与测试"
+python -B -X utf8 engine/cli.py failover --failed codex/<model> --reason quota --role builder-deep --caps <caps.json>
+python -B -X utf8 engine/cli.py cooldown list
+python -B -X utf8 engine/cli.py cooldown clear codex/*
 
 # 4. 本机模型能力手动覆盖（最高优先级：新模型未上榜先升格 / 近期异常踢出复杂工作）
 python -B -X utf8 engine/cli.py config rate set <model_id> --intelligence 98 --tendencies reasoning=95,coding=99,search=96 --reason "新模型实测极强"

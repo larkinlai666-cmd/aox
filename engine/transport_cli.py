@@ -16,37 +16,194 @@ from .local_config import BLOCKING_STATUSES, interface_status, read_local_config
 from .modes import compose_prompt, load_modes
 from .project_profile import is_protected_read_file, is_readonly_path, is_shared_ledger, load_profile, relative_name
 from .registry import PolicyError, candidates, check_policy, discover_clis, load_registry
-from .state import cooling, read_machine_profile, read_state, record_outcome, record_round, set_cooldown
+from .state import (
+    cooling,
+    parse_retry_after_seconds,
+    read_machine_profile,
+    read_state,
+    record_outcome,
+    record_round,
+    set_cooldown,
+)
 from . import transport_local
 from .transport_acp import kill_tree, run_acp, start_process
 
 
-def error_kind(code, stdout, stderr=""):
-    body = (stderr + "\n" + stdout).strip()
-    if not code and len(body) <= 1200 and body.startswith("{"):
+_STRUCTURED_PREFIX_RE = re.compile(
+    r"^\s*(?:error|api\s+error|fatal|exception|http(?:\s+error)?\s*\d{3}|status(?:\s+code)?\s*[:=(]?\s*\d{3}|429\b"
+    r"|resource_exhausted|rate[ -]?limit|usage\s+limit|weekly\s+limit|5-?hour\s+limit|quota\b|too\s+many\s+requests"
+    r"|insufficient_quota|service\s+quota|credit\s+balance\s+is\s+too\s+low|out\s+of\s+credits|billing\s+(?:hard\s+)?limit"
+    r"|you(?:'ve|\s+have)\s+(?:hit|reached|exceeded|exhausted)\s+your"
+    r"|your\s+(?:[\w-]+\s+){0,3}(?:quota|usage\s+limit|weekly\s+limit|5-?hour\s+limit|rate\s+limit|credit\s+balance)"
+    r"|额度|配额|请求过于频繁)",
+    re.I,
+)
+
+_PROVIDER_QUOTA_LINE_RE = re.compile(
+    r"(?:"
+    r"(?:http(?:\s+error)?|status(?:\s+code)?|code|error)\s*[:=(\[]?\s*429\b|\[429\b|\b429\s+too\s+many"
+    r"|insufficient_quota|resource_exhausted|too\s+many\s+requests"
+    r"|rate[ -]?limit\s*(?:exceeded|reached|hit|error|:)"
+    r"|usage\s+limit\s*(?:exceeded|reached|hit|:)"
+    r"|(?:you(?:'ve|\s+have)|account)\s+(?:hit|reached|exceeded|exhausted)\s+(?:your\s+)?(?:[\w-]+\s+){0,3}(?:quota|usage\s+limit|weekly\s+limit|5-?hour\s+limit|rate\s+limit|limit)"
+    r"|(?:your|service|api)\s+(?:[\w-]+\s+){0,2}(?:quota|usage\s+limit|weekly\s+limit|5-?hour\s+limit|rate\s+limit)\s+(?:has\s+been\s+)?(?:exceeded|exhausted|reached)"
+    r"|quota\s+(?:exceeded|exhausted)|service\s+quota"
+    r"|credit\s+balance\s+is\s+too\s+low|out\s+of\s+credits|billing\s+(?:hard\s+)?limit\s+reached"
+    r"|(?:额度|配额)\s*(?:已用完|已耗尽|耗尽|不足|达上限)|请求过于频繁"
+    r")",
+    re.I,
+)
+
+_QUOTA_JSON_TYPES = frozenset({
+    "rate_limit_error", "insufficient_quota", "quota_exceeded", "resource_exhausted", "too_many_requests",
+})
+
+
+def _json_error_kind(env):
+    """Classify a parsed JSON {"error": ...} envelope strictly by provider error fields/message."""
+    if not isinstance(env, dict) or not env.get("error"):
+        return None, ""
+    err = env["error"]
+    if isinstance(err, dict):
+        code_val = err.get("code")
+        status_val = err.get("status")
+        type_val = str(err.get("type") or err.get("error_type") or "").strip().casefold()
+        msg = str(err.get("message") or "").strip()
+        if (
+            code_val in (429, "429")
+            or status_val in (429, "429", "RESOURCE_EXHAUSTED", "resource_exhausted")
+            or type_val in _QUOTA_JSON_TYPES
+            or _PROVIDER_QUOTA_LINE_RE.search(msg)
+        ):
+            return "quota", msg or json.dumps(err, ensure_ascii=False)
+        if code_val in (502, 503, 529, "502", "503", "529") or _TRANSIENT_ERR_RE.search(msg):
+            return "transient", msg or json.dumps(err, ensure_ascii=False)
+        return None, ""
+    if isinstance(err, str):
+        if _PROVIDER_QUOTA_LINE_RE.search(err):
+            return "quota", err.strip()
+        if _TRANSIENT_ERR_RE.search(err):
+            return "transient", err.strip()
+    return None, ""
+
+_LOOSE_NONZERO_QUOTA_RE = re.compile(
+    r"\b429\b|\bquota\b|rate[ -]?limit|usage\s+limit|weekly\s+limit|5-?hour\s+limit|too\s+many\s+requests"
+    r"|insufficient_quota|resource_exhausted|credit\s+balance|out\s+of\s+credits|billing\s+limit"
+    r"|额度|配额|请求过于频繁",
+    re.I,
+)
+
+_TRANSIENT_ERR_RE = re.compile(r"\b(?:502|503|529)\b|overload|service unavailable|bad gateway", re.I)
+
+
+def _decode_stream(val):
+    if isinstance(val, bytes):
+        return val.decode(errors="replace")
+    return str(val or "")
+
+
+def _find_structured_quota_line(text, *, max_tail_lines=None):
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if max_tail_lines is not None:
+        lines = lines[-max_tail_lines:]
+    for line in reversed(lines):
+        if line.startswith("{") and len(line) <= 1200:
+            try:
+                env = json.loads(line)
+                jkind, jmsg = _json_error_kind(env)
+                if jkind == "quota":
+                    return jmsg
+            except ValueError:
+                pass
+        if _STRUCTURED_PREFIX_RE.search(line) and _PROVIDER_QUOTA_LINE_RE.search(line):
+            return line
+    return None
+
+
+def _find_matching_line(text, pattern):
+    for raw_line in reversed(text.splitlines()):
+        line = raw_line.strip()
+        if line and pattern.search(line):
+            return line
+    return None
+
+
+def error_detail(code, stdout, stderr="", *, is_timeout=False):
+    """Classify provider failure into (kind, matched_line, structured).
+
+    `structured=True` is reserved for non-zero JSON error envelopes and anchored provider error lines so
+    normal prose, exitCode=0 envelopes, or tool stdout/stderr during timeouts can never trip channel-wide cooldowns.
+    """
+    out_s = str(stdout or "").strip()
+    err_s = str(stderr or "").strip()
+
+    if is_timeout:
+        tail = err_s[-2048:] if err_s else (out_s[-1024:] if len(out_s) <= 1200 else "")
+        if not tail:
+            return None, "", False
+        # Inspect only the final few non-empty lines so earlier test/command output in stderr cannot masquerade
+        # as a provider hang error.
+        line = _find_structured_quota_line(tail, max_tail_lines=3)
+        if line:
+            return "quota", line, True
+        return None, "", False
+
+    # Unwrap short JSON error envelope even when CLI exited 0, but keep exitCode=0 strictly model-scoped
+    # (`structured=False`) so model-authored JSON answers can never trip a channel-wide circuit breaker.
+    orig_code = code
+    body = (err_s + "\n" + out_s).strip()
+    if not orig_code and len(body) <= 1200 and body.startswith("{"):
         try:
             envelope = json.loads(body)
-            if isinstance(envelope, dict) and envelope.get("error"):
-                body = json.dumps(envelope["error"], ensure_ascii=False)
-                code = 1
+            jkind, jmsg = _json_error_kind(envelope)
+            if jkind:
+                return jkind, jmsg, False
+            return None, "", False
         except ValueError:
             pass
-    if not code:
-        if len(body) > 600:
-            return None
-        # A successful answer discussing status codes is not a provider error.
-        reported = re.search(r"(?:exhausted|exceeded|reached|hit|out of|insufficient|no remaining)"
-                             r".{0,55}(?:quota|rate[ -]?limit|usage limit)|(?:quota|usage limit)"
-                             r".{0,25}(?:exhausted|exceeded|reached)|(?:额度|配额).{0,8}(?:已用完|耗尽|不足)", body, re.I)
-        if not reported and not re.match(r"(?is)^(?:(?:error|api error|http(?: error)?|status(?: code)?|resource_exhausted)"
-                        r"\s*[:=( ]*)?(?:429\b|50[23]\b|529\b|quota\b|rate[ -]?limit|too many requests"
-                        r"|service unavailable|overloaded|额度|配额|请求过于频繁)", body):
-            return None
-    if re.search(r"\b429\b|\bquota\b|rate[ -]?limit|usage limit|too many requests|额度|配额|请求过于频繁", body, re.I):
-        return "quota"
-    if re.search(r"\b(?:502|503|529)\b|overload|service unavailable|bad gateway", body, re.I):
-        return "transient"
-    return None
+
+    if not orig_code:
+        # Strict guard on exitCode=0: ignore long answers or prose discussing quota/limits.
+        if len(body) > 300:
+            return None, "", False
+        non_empty = [ln.strip() for ln in body.splitlines() if ln.strip()]
+        if not non_empty or len(non_empty) > 4:
+            return None, "", False
+        first = non_empty[0]
+        if _STRUCTURED_PREFIX_RE.search(first) and _PROVIDER_QUOTA_LINE_RE.search(first):
+            return "quota", first, False
+        if _STRUCTURED_PREFIX_RE.search(first) and _TRANSIENT_ERR_RE.search(first):
+            return "transient", first, False
+        return None, "", False
+
+    # Exit code != 0: prefer structured provider error lines from stderr tail, then stdout tail.
+    for chunk in (err_s[-2048:], out_s[-2048:]):
+        if not chunk:
+            continue
+        line = _find_structured_quota_line(chunk)
+        if line:
+            return "quota", line, True
+
+    # Unstructured non-zero fallback: keep cooldown model-scoped (structured=False).
+    for chunk in (err_s[-2048:], out_s[-600:] if len(out_s) <= 600 else ""):
+        if not chunk:
+            continue
+        line = _find_matching_line(chunk, _LOOSE_NONZERO_QUOTA_RE)
+        if line:
+            return "quota", line, False
+
+    for chunk in (err_s[-2048:], out_s[-2048:]):
+        if not chunk:
+            continue
+        line = _find_matching_line(chunk, _TRANSIENT_ERR_RE)
+        if line:
+            return "transient", line, False
+    return None, "", False
+
+
+def error_kind(code, stdout, stderr=""):
+    kind, _, _ = error_detail(code, stdout, stderr)
+    return kind
 
 
 WEB_RESEARCH_ROLES = frozenset({"researcher", "scout-global", "scout-cn"})
@@ -322,7 +479,7 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
                 target["capabilityWarning"] = f"已按 --force 强制越级执行 {model}（{gate_reason}）。"
             if target.get("sameBrainFallback"):
                 target["disclosure"] = spec["sameBrainDisclosure"]
-            if not cooling(target, state):
+            if not cooling(target, state, registry=registry):
                 yield target
             return
         if model:
@@ -356,7 +513,7 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
                 target["belowCapabilityFloor"] = True
                 target["forcedBelowFloor"] = True
                 target["capabilityWarning"] = f"已按 --force 强制越级执行 {model}（{gate_reason}）。"
-            if not cooling(target, state):
+            if not cooling(target, state, registry=registry):
                 yield target
             return
     if model and not cli:
@@ -451,7 +608,7 @@ def local_targets(job, registry, role, state, catalog, local_config=None, discov
                 target["belowCapabilityFloor"] = True
                 target["forcedBelowFloor"] = True
                 target["capabilityWarning"] = f"已按 --force 强制越级执行 {c['model']}（{gate_reason}）。"
-            if not cooling(target, state):
+            if not cooling(target, state, registry=registry):
                 yield target
         return
 
@@ -608,6 +765,7 @@ def dispatch(job, registry, discovered, allowed, *, slot_allocator=None):
             ))
         from .registry import _dedupe_targets
         cloud_targets = _dedupe_targets(cloud_targets)
+        timed_out_clis = set()
         for target in cloud_targets:
             if target.get("transport") == "coordinator-native":
                 if not readonly:
@@ -661,7 +819,7 @@ def dispatch(job, registry, discovered, allowed, *, slot_allocator=None):
                 attempts.append({"cliId": "local", "model": entry["model"], "exitCode": result["exitCode"]})
                 break
             cli, model = target["cliId"], target["model"]
-            if cli not in discovered or cooling(target, read_state()):
+            if cli not in discovered or cli in timed_out_clis or cooling(target, read_state(), registry=registry):
                 continue
             row = catalog[cli]
             check_policy(registry, row["kind"], cli, model)
@@ -680,13 +838,24 @@ def dispatch(job, registry, discovered, allowed, *, slot_allocator=None):
                 before = guardrails.snapshot(job["profile"].root)
                 start = time.monotonic()
                 reason = None
+                err_line = ""
+                err_structured = False
                 try:
                     result = execute(row, executable, target, folder, prompt, readonly, job)
                 except Exception as exc:
                     # Even malformed provider output must pass the post-run audit.
-                    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
-                        reason = "timeout"
-                    result = {"exitCode": 1, "output": str(exc)}
+                    if isinstance(exc, subprocess.TimeoutExpired):
+                        tout_out = _decode_stream(exc.stdout).strip()
+                        tout_err = _decode_stream(exc.stderr).strip()
+                        detected, err_line, err_structured = error_detail(1, tout_out, tout_err, is_timeout=True)
+                        reason = detected if detected == "quota" else "timeout"
+                        result = {"exitCode": 1, "output": tout_out or str(exc), "stderr": tout_err}
+                    elif isinstance(exc, TimeoutError):
+                        detected, err_line, err_structured = error_detail(1, "", str(exc), is_timeout=True)
+                        reason = detected if detected == "quota" else "timeout"
+                        result = {"exitCode": 1, "output": str(exc)}
+                    else:
+                        result = {"exitCode": 1, "output": str(exc)}
                 latency = round((time.monotonic() - start) * 1000)
                 after = guardrails.snapshot(job["profile"].root)
                 bad = _violations(before, after, allowed, job["profile"])
@@ -705,7 +874,10 @@ def dispatch(job, registry, discovered, allowed, *, slot_allocator=None):
             if target.get("sameBrainFallback"):
                 result.update(sameBrainFallback=True, disclosure=target["disclosure"])
             attempts.append({"cliId": cli, "model": model, "exitCode": result["exitCode"]})
-            reason = reason or error_kind(result["exitCode"], result["output"], result.get("stderr", ""))
+            if not reason:
+                reason, err_line, err_structured = error_detail(
+                    result["exitCode"], result["output"], result.get("stderr", "")
+                )
             if bad:
                 result.update(exitCode=3, violations=bad)
                 reason = "violation"
@@ -717,13 +889,37 @@ def dispatch(job, registry, discovered, allowed, *, slot_allocator=None):
                         f"该接口已累计 {hits} 次触发额度上限；若本机无此接口额度，可执行 "
                         f"aox config quota set {cli}/{model} no_quota --auto-substitute 永久避让并设定替代生态位。"
                     )
-            if reason not in ("transient", "quota"):
+            if reason not in ("transient", "quota", "timeout"):
                 if reason:
                     result["reason"] = reason
                 break
-            set_cooldown(target, reason, registry["policies"]["retryCooldownSeconds"][reason])
+            if reason == "timeout":
+                timed_out_clis.add(cli)
+                attempts[-1]["reason"] = reason
+                result.update(exitCode=result["exitCode"] or 1, reason=reason)
+                if not readonly and guardrails.changed_paths(before, after):
+                    result["recoveryRequired"] = True
+                    break
+                if job.get("cli"):
+                    break
+                set_cooldown(target, "transient", registry["policies"]["retryCooldownSeconds"]["transient"],
+                             registry=registry, scope="model")
+                if len(attempts) > registry["roles"][route_role].get("maxRetries", len(catalog)):
+                    break
+                continue
+            cd_secs = (
+                parse_retry_after_seconds(err_line)
+                if (reason == "quota" and err_structured and err_line)
+                else None
+            ) or registry["policies"]["retryCooldownSeconds"]["quota" if reason == "quota" else "transient"]
+            # Only structured provider quota signals may trip channel/brainFamily circuit breakers;
+            # heuristic / unstructured matches stay safely scoped to the single model.
+            cd_scope = None if (reason == "quota" and err_structured) else "model"
+            cd_info = set_cooldown(target, reason, cd_secs, registry=registry, scope=cd_scope)
             attempts[-1]["reason"] = reason
-            result.update(exitCode=result["exitCode"] or 1, reason=reason)
+            attempts[-1]["cooldownScope"] = cd_info["scope"]
+            result.update(exitCode=result["exitCode"] or 1, reason=reason,
+                          cooldownKeys=cd_info["keys"], cooldownScope=cd_info["scope"])
             if not readonly and guardrails.changed_paths(before, after):
                 result["recoveryRequired"] = True
                 break
