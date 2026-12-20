@@ -1,11 +1,10 @@
 ---
 id: review
-name: 异源硬伤审查与变更裁决
+name: 独立硬伤审查与变更裁决
 output: verdict
 access: read
 exec: false
 diff: true
-default_role: reviewer-eng
 max_rounds: 2
 after: 审查结论是线索不是命令：逐条回源码或事实核实后由主控决定修或留，小问题主控直接自修
 ---

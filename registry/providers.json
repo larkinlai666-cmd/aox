@@ -1,16 +1,35 @@
 {
-  "schema": "aox-registry/4",
-  "version": "0.7.0",
-  "capabilityBaselineDate": "2026-12-20",
-  "benchmarkBaselineSources": ["epoch-eci", "lmarena", "terminal-bench"],
-  "benchmarkAliases": {
-    "deepseek-flash": "deepseek-v4.1-flash"
-  },
+  "schema": "aox-registry/5",
+  "version": "1.0.0",
   "channelAliases": {
     "agy": "antigravity",
     "claudeagent": "claude",
     "cursor-grok": "cursor",
     "kimi-code": "kimi"
+  },
+  "brainFamilies": {
+    "claude": ["claude", "opus", "sonnet", "haiku", "fable"],
+    "gemini": ["gemini"],
+    "openai": ["gpt-", "codex", "o1", "o3", "o4"],
+    "grok": ["grok"],
+    "kimi": ["kimi", "k2", "k3"],
+    "deepseek": ["deepseek"],
+    "qwen": ["qwen"],
+    "glm": ["glm"],
+    "minimax": ["minimax"],
+    "llama": ["llama"]
+  },
+  "familyTraits": {
+    "grok": {
+      "specialties": ["overseas-intel", "redteam"],
+      "bestFor": "海外情报综合与毒舌红队反例压测（原生通道另具 X/实时社媒检索）",
+      "avoidFor": ["heavy-coding", "deep-refactoring"]
+    },
+    "kimi": {
+      "specialties": ["cn-community-intel", "long-cn-docs"],
+      "bestFor": "国内中文社区资料检索与长文档初析",
+      "avoidFor": ["heavy-coding", "deep-refactoring"]
+    }
   },
   "channelCapabilities": {
     "antigravity": {
@@ -18,560 +37,137 @@
       "proxyShell": true,
       "webTool": "native_deep",
       "quotaScope": "brainFamily",
-      "strengths": ["reasoning", "planning", "writing", "search", "web-deep"]
+      "specialties": ["planning", "web-deep-research", "multi-model-host", "writing"],
+      "bestFor": "全栈统筹、全网多源深度调研、托管异源督导与长文定稿",
+      "avoidFor": []
     },
     "gemini": {
       "nativeBrains": ["gemini"],
       "proxyShell": false,
       "webTool": "native_deep",
       "quotaScope": "channel",
-      "strengths": ["reasoning", "planning", "fast", "search", "web-deep"]
+      "specialties": ["planning", "web-deep-research", "long-context"],
+      "bestFor": "全网深度调研、大上下文综合与规划推演",
+      "avoidFor": []
     },
     "claude": {
       "nativeBrains": ["claude"],
       "proxyShell": false,
       "webTool": "native_deep",
       "quotaScope": "channel",
-      "strengths": ["reasoning", "architecture", "coding", "review", "writing", "search", "web-deep"]
+      "specialties": ["architecture", "deep-coding", "writing", "review"],
+      "bestFor": "复杂架构设计、核心编码实现、深度审查与高质量写作",
+      "avoidFor": []
     },
     "grok": {
       "nativeBrains": ["grok"],
       "proxyShell": false,
       "webTool": "native_deep",
       "quotaScope": "channel",
-      "strengths": ["search", "social", "web-deep", "redteam", "review"]
+      "specialties": ["x-social-realtime", "overseas-intel", "redteam"],
+      "bestFor": "海外 X/实时社媒一手舆情检索与毒舌红队反例压测",
+      "avoidFor": ["heavy-coding", "deep-refactoring"]
     },
     "kimi": {
       "nativeBrains": ["kimi"],
       "proxyShell": false,
       "webTool": "native_deep",
       "quotaScope": "channel",
-      "strengths": ["search", "cn", "web-deep", "coding"]
+      "specialties": ["cn-community-intel", "long-cn-docs"],
+      "bestFor": "国内中文社区一手资料检索与中文长文档初析",
+      "avoidFor": ["heavy-coding", "deep-refactoring"]
     },
     "codex": {
       "nativeBrains": ["openai"],
       "proxyShell": false,
       "webTool": "limited",
       "quotaScope": "channel",
-      "strengths": ["coding", "deep", "review"]
+      "specialties": ["deep-coding", "repo-audit", "terminal-exec", "review"],
+      "bestFor": "重工程实现、底层重构、终端实证调试与严谨代码硬伤审查",
+      "avoidFor": []
     },
     "cursor": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "limited",
       "quotaScope": "model",
-      "strengths": ["coding"]
+      "specialties": ["ide-coding", "fast-edit"],
+      "bestFor": "按托管模型能力承接受控编辑或对应专长任务",
+      "avoidFor": []
     },
     "opencode": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "limited",
       "quotaScope": "model",
-      "strengths": ["coding", "reasoning", "web-deep"]
+      "specialties": ["acp-multi-model", "coding", "reasoning"],
+      "bestFor": "托管第三方强模型的标准 ACP 执行壳子",
+      "avoidFor": []
     },
     "dsh": {
       "nativeBrains": ["deepseek"],
       "proxyShell": true,
       "webTool": "unknown",
       "quotaScope": "model",
-      "strengths": ["coding", "reasoning", "cn"]
+      "specialties": ["reasoning", "coding", "cn"],
+      "bestFor": "中文语境逻辑推演、边界红队与代码分析",
+      "avoidFor": []
     },
     "deepseek": {
       "nativeBrains": ["deepseek"],
       "proxyShell": false,
       "webTool": "unknown",
       "quotaScope": "model",
-      "strengths": ["reasoning", "coding", "cn"]
+      "specialties": ["reasoning", "coding", "cn"],
+      "bestFor": "数学/逻辑推演与中文推理分析",
+      "avoidFor": []
     },
     "qwen": {
       "nativeBrains": ["qwen"],
       "proxyShell": false,
       "webTool": "unknown",
       "quotaScope": "model",
-      "strengths": ["coding", "cn", "fast"]
+      "specialties": ["coding", "cn", "fast"],
+      "bestFor": "中文理解与轻中度工程辅助",
+      "avoidFor": []
+    },
+    "local": {
+      "nativeBrains": [],
+      "proxyShell": false,
+      "webTool": "none",
+      "quotaScope": "model",
+      "specialties": ["zero-token-batch", "triage", "extraction"],
+      "bestFor": "大批量重复初筛、摘要降噪、分类打标（零 Token）",
+      "avoidFor": ["complex-architecture", "heavy-coding", "final-verdict"]
     },
     "codebuddy": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "unknown",
       "quotaScope": "model",
-      "strengths": ["coding", "reasoning"]
+      "specialties": ["acp-multi-model", "coding"],
+      "bestFor": "多模型 ACP 辅助执行",
+      "avoidFor": []
     },
     "hermes": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "unknown",
       "quotaScope": "model",
-      "strengths": ["coding", "reasoning"]
+      "specialties": ["acp-multi-model", "coding"],
+      "bestFor": "多模型 ACP 辅助执行",
+      "avoidFor": []
     },
     "pi": {
       "nativeBrains": [],
       "proxyShell": true,
       "webTool": "unknown",
       "quotaScope": "model",
-      "strengths": ["coding", "reasoning"]
+      "specialties": ["acp-multi-model", "coding"],
+      "bestFor": "多模型 ACP 辅助执行",
+      "avoidFor": []
     }
   },
-  "capabilityGates": {
-    "high": {
-      "minGrade": "A",
-      "minIntelligence": 85,
-      "minTrait": 80,
-      "allowLocal": false,
-      "allowPlaceholder": false
-    },
-    "medium": {
-      "minGrade": "B",
-      "minIntelligence": 74,
-      "minTrait": 65,
-      "allowLocal": false,
-      "allowPlaceholder": false
-    },
-    "low": {
-      "minGrade": "C",
-      "minIntelligence": 0,
-      "minTrait": 0,
-      "allowLocal": true,
-      "allowPlaceholder": true
-    }
-  },
-  "modelProfiles": [
-    {
-      "match": "(?:distill|[-_:@](?:mini|nano|micro|tiny|lite|small)(?:$|[-_:@])|[-_:@](?:0\\.\\d+|[1-9](?:\\.\\d+)?|1[0-4](?:\\.\\d+)?)b(?:$|[-_:@]))",
-      "brainFamily": "auto-infer",
-      "tier": "fast",
-      "grade": "C",
-      "maxComplexity": "low",
-      "intelligence": 65.0,
-      "tendencies": {
-        "reasoning": 63.0,
-        "coding": 66.0,
-        "writing": 64.0,
-        "search": 64.0
-      },
-      "strengths": ["fast", "reading"]
-    },
-    {
-      "match": "^(?!^(?:[^/]+/)?deepseek[-_.]?(?:v4(?:\\.\\d+)?[-_.]?)?flash(?:$|[-_](?:\\d{4}|preview|latest|free)$)).*[-_:@]flash(?:$|[-_:@])",
-      "brainFamily": "auto-infer",
-      "tier": "fast",
-      "grade": "C",
-      "maxComplexity": "low",
-      "intelligence": 68.0,
-      "tendencies": {
-        "reasoning": 66.0,
-        "coding": 68.0,
-        "writing": 70.0,
-        "search": 68.0
-      },
-      "strengths": ["fast", "reading"]
-    },
-    {
-      "match": "^(?:[^/]+/)?claude-fable(?:[-_](?:\\d+(?:\\.\\d+)?|high|max|xhigh|pro|preview|latest))*$",
-      "brainFamily": "claude",
-      "tier": "flagship",
-      "grade": "S",
-      "maxComplexity": "high",
-      "intelligence": 96.2,
-      "tendencies": {
-        "reasoning": 87.8,
-        "coding": 92.8,
-        "writing": 92.9,
-        "search": 91.9
-      },
-      "strengths": ["reasoning", "architecture", "review", "coding", "deep", "writing", "planning"]
-    },
-    {
-      "match": "^(?:[^/]+/)?claude-opus(?:[-_](?:\\d+(?:\\.\\d+)?|high|max|xhigh|pro|preview|latest))*$",
-      "brainFamily": "claude",
-      "tier": "flagship",
-      "grade": "S",
-      "maxComplexity": "high",
-      "intelligence": 94.3,
-      "tendencies": {
-        "reasoning": 93.6,
-        "coding": 96.0,
-        "writing": 97.5,
-        "search": 88.6
-      },
-      "strengths": ["reasoning", "architecture", "review", "coding", "deep", "writing", "planning"]
-    },
-    {
-      "match": "^(?:[^/]+/)?claude-sonnet(?:[-_](?:\\d+(?:\\.\\d+)?|high|max|xhigh|pro|preview|latest))*$",
-      "brainFamily": "claude",
-      "tier": "balanced",
-      "grade": "A",
-      "maxComplexity": "high",
-      "intelligence": 88.8,
-      "tendencies": {
-        "reasoning": 85.1,
-        "coding": 89.4,
-        "writing": 82.6,
-        "search": 88.8
-      },
-      "strengths": ["coding", "writing", "planning", "review"]
-    },
-    {
-      "match": "claude-haiku",
-      "brainFamily": "claude",
-      "tier": "fast",
-      "grade": "C",
-      "maxComplexity": "low",
-      "intelligence": 68.0,
-      "tendencies": {
-        "reasoning": 66.0,
-        "coding": 68.0,
-        "writing": 70.0,
-        "search": 68.0
-      },
-      "strengths": ["fast", "reading"]
-    },
-    {
-      "match": "^(?:[^/]+/)?gemini-(?:\\d+(?:\\.\\d+)?-)?neon(?:[-_](?:\\d+(?:\\.\\d+)?|high|xhigh|max|pro|preview|latest))*$",
-      "brainFamily": "gemini",
-      "tier": "flagship",
-      "grade": "S",
-      "maxComplexity": "high",
-      "intelligence": 97.3,
-      "tendencies": {
-        "reasoning": 97.7,
-        "coding": 94.3,
-        "writing": 95.0,
-        "search": 97.3
-      },
-      "strengths": ["reasoning", "planning", "fullstack", "writing", "architecture", "review"]
-    },
-    {
-      "match": "^(?:[^/]+/)?gemini-4-carbon(?:[-_](?:\\d+(?:\\.\\d+)?|high|xhigh|max|pro|preview|latest))*$",
-      "brainFamily": "gemini",
-      "tier": "flagship",
-      "grade": "S",
-      "maxComplexity": "high",
-      "intelligence": 95.2,
-      "tendencies": {
-        "reasoning": 96.8,
-        "coding": 94.4,
-        "writing": 97.8,
-        "search": 95.2
-      },
-      "strengths": ["reasoning", "planning", "writing", "coding", "architecture", "review"]
-    },
-    {
-      "match": "^(?:[^/]+/)?gemini-4-hydrogen(?:[-_](?:\\d+(?:\\.\\d+)?|high|xhigh|max|pro|preview|latest))*$",
-      "brainFamily": "gemini",
-      "tier": "flagship",
-      "grade": "S",
-      "maxComplexity": "high",
-      "intelligence": 90.8,
-      "tendencies": {
-        "reasoning": 90.5,
-        "coding": 88.3,
-        "writing": 92.5,
-        "search": 90.8
-      },
-      "strengths": ["reasoning", "planning", "writing", "coding"]
-    },
-    {
-      "match": "gemini-pro-orchestrator",
-      "brainFamily": "gemini",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 76.0,
-      "tendencies": {
-        "reasoning": 76.0,
-        "coding": 72.0,
-        "writing": 76.0,
-        "search": 76.0
-      },
-      "strengths": ["planning", "fullstack"]
-    },
-    {
-      "match": "^(?:[^/]+/)?gemini(?:[-_]\\d+(?:\\.\\d+)?)*[-_](?:pro|ultra)(?:[-_](?:\\d+(?:\\.\\d+)?|high|max|xhigh|preview|latest))*$",
-      "brainFamily": "gemini",
-      "tier": "balanced",
-      "grade": "A",
-      "maxComplexity": "high",
-      "intelligence": 88.0,
-      "tendencies": {
-        "reasoning": 88.0,
-        "coding": 86.0,
-        "writing": 88.0,
-        "search": 87.7
-      },
-      "strengths": ["reasoning", "planning", "writing", "fullstack", "architecture"]
-    },
-    {
-      "match": "gemini.*(?:flash|lite)",
-      "brainFamily": "gemini",
-      "tier": "fast",
-      "grade": "C",
-      "maxComplexity": "low",
-      "intelligence": 68.0,
-      "tendencies": {
-        "reasoning": 66.0,
-        "coding": 68.0,
-        "writing": 70.0,
-        "search": 68.0
-      },
-      "strengths": ["fast", "reading"]
-    },
-    {
-      "match": "^(?:[^/]+/)?gpt-6\\.3-astra(?:[-_](?:\\d+(?:\\.\\d+)?|high|max|xhigh|pro|preview|latest))*$",
-      "brainFamily": "openai",
-      "tier": "flagship",
-      "grade": "S",
-      "maxComplexity": "high",
-      "intelligence": 98.6,
-      "tendencies": {
-        "reasoning": 93.6,
-        "coding": 98.6,
-        "writing": 93.6,
-        "search": 98.6
-      },
-      "strengths": ["coding", "deep", "reasoning", "architecture", "review", "fullstack"]
-    },
-    {
-      "match": "^(?:[^/]+/)?gpt-(?:\\d+(?:\\.\\d+)?-)?astra(?:[-_](?:\\d+(?:\\.\\d+)?|high|max|xhigh|pro|preview|latest))*$",
-      "brainFamily": "openai",
-      "tier": "flagship",
-      "grade": "S",
-      "maxComplexity": "high",
-      "intelligence": 90.9,
-      "tendencies": {
-        "reasoning": 82.0,
-        "coding": 89.0,
-        "writing": 75.0,
-        "search": 85.0
-      },
-      "strengths": ["coding", "deep", "reasoning", "architecture", "review", "fullstack"]
-    },
-    {
-      "match": "^(?:[^/]+/)?gpt-(?:\\d+(?:\\.\\d+)?-)?terra(?:[-_](?:\\d+(?:\\.\\d+)?|high|medium|preview|latest))*$",
-      "brainFamily": "openai",
-      "tier": "balanced",
-      "grade": "A",
-      "maxComplexity": "high",
-      "intelligence": 87.1,
-      "tendencies": {
-        "reasoning": 79.8,
-        "coding": 84.9,
-        "writing": 68.8,
-        "search": 87.1
-      },
-      "strengths": ["coding", "review", "fast"]
-    },
-    {
-      "match": "^(?:[^/]+/)?gpt-(?:\\d+(?:\\.\\d+)?-)?sol(?:[-_](?:\\d+(?:\\.\\d+)?|high|medium|preview|latest))*$",
-      "brainFamily": "openai",
-      "tier": "balanced",
-      "grade": "A",
-      "maxComplexity": "high",
-      "intelligence": 86.8,
-      "tendencies": {
-        "reasoning": 75.9,
-        "coding": 82.7,
-        "writing": 66.2,
-        "search": 82.8
-      },
-      "strengths": ["coding", "fast", "review", "reading"]
-    },
-    {
-      "match": "gpt-.*(?:luna|mini|nano)",
-      "brainFamily": "openai",
-      "tier": "fast",
-      "grade": "C",
-      "maxComplexity": "low",
-      "intelligence": 73.7,
-      "tendencies": {
-        "reasoning": 67.9,
-        "coding": 74.9,
-        "writing": 59.7,
-        "search": 80.4
-      },
-      "strengths": ["fast", "reading", "coding"]
-    },
-    {
-      "match": "(?:grok-4\\.7|grok-[5-9](?:\\.\\d+)?)(?=$|[-_](?:\\d|high|pro|preview|latest))",
-      "brainFamily": "grok",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 74.1,
-      "tendencies": {
-        "reasoning": 68.8,
-        "coding": 76.5,
-        "writing": 64.6,
-        "search": 74.1
-      },
-      "strengths": ["search", "social", "redteam"]
-    },
-    {
-      "match": "grok-",
-      "brainFamily": "grok",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 77.5,
-      "tendencies": {
-        "reasoning": 74.9,
-        "coding": 78.5,
-        "writing": 74.5,
-        "search": 87.0
-      },
-      "strengths": ["search", "social", "redteam"]
-    },
-    {
-      "match": "k3\\.1-pro-highspeed|highspeed",
-      "brainFamily": "kimi",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 78.0,
-      "tendencies": {
-        "reasoning": 76.0,
-        "coding": 80.0,
-        "writing": 75.0,
-        "search": 78.0
-      },
-      "strengths": ["search", "cn", "fast", "coding"]
-    },
-    {
-      "match": "(?:k3\\.1-pro|k3d1|k[4-9](?:\\.\\d+)?-pro)(?=$|[-_](?:agent|\\d|preview|latest))",
-      "brainFamily": "kimi",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 82.0,
-      "tendencies": {
-        "reasoning": 79.8,
-        "coding": 83.2,
-        "writing": 76.4,
-        "search": 82.0
-      },
-      "strengths": ["search", "cn", "coding", "reasoning", "review", "writing"]
-    },
-    {
-      "match": "(?:^|/)k3(?:$|[-_])|kimi-for-coding",
-      "brainFamily": "kimi",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 80.4,
-      "tendencies": {
-        "reasoning": 82.7,
-        "coding": 82.9,
-        "writing": 80.1,
-        "search": 80.4
-      },
-      "strengths": ["search", "cn", "coding", "fast", "reading"]
-    },
-    {
-      "match": "^(?:[^/]+/)?deepseek[-_.]?(?:v4\\.1[-_.]?)?flash(?:$|[-_](?:\\d{4}|preview|latest|free))",
-      "brainFamily": "deepseek",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 80.1,
-      "tendencies": {
-        "reasoning": 80.9,
-        "coding": 82.4,
-        "writing": 76.5,
-        "search": 80.1
-      },
-      "strengths": ["reasoning", "coding", "cn", "fast"]
-    },
-    {
-      "match": "deepseek(?=$|[-_](?:r\\d+|v\\d+(?:\\.\\d+)?|chat|reasoner|coder|pro)(?:$|[-_](?:\\d{4}|preview|latest)))",
-      "brainFamily": "deepseek",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 78.0,
-      "tendencies": {
-        "reasoning": 78.0,
-        "coding": 80.0,
-        "writing": 74.0,
-        "search": 78.0
-      },
-      "strengths": ["reasoning", "coding", "cn", "review"]
-    },
-    {
-      "match": "qwen[-_]?4[-_]?max",
-      "brainFamily": "qwen",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 83.1,
-      "tendencies": {
-        "reasoning": 81.6,
-        "coding": 86.7,
-        "writing": 78.1,
-        "search": 83.1
-      },
-      "strengths": ["coding", "cn", "reasoning"]
-    },
-    {
-      "match": "qwen.*flash",
-      "brainFamily": "qwen",
-      "tier": "fast",
-      "grade": "C",
-      "maxComplexity": "low",
-      "intelligence": 66.0,
-      "tendencies": {
-        "reasoning": 64.0,
-        "coding": 68.0,
-        "writing": 64.0,
-        "search": 66.0
-      },
-      "strengths": ["fast", "cn", "reading"]
-    },
-    {
-      "match": "qwen",
-      "brainFamily": "qwen",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 76.0,
-      "tendencies": {
-        "reasoning": 75.0,
-        "coding": 78.0,
-        "writing": 74.0,
-        "search": 76.0
-      },
-      "strengths": ["coding", "cn", "fast", "reading"]
-    },
-    {
-      "match": "composer",
-      "brainFamily": "cursor",
-      "tier": "balanced",
-      "grade": "B",
-      "maxComplexity": "medium",
-      "intelligence": 74.0,
-      "tendencies": {
-        "reasoning": 70.0,
-        "coding": 78.0,
-        "writing": 68.0,
-        "search": 70.0
-      },
-      "strengths": ["coding", "fast"]
-    },
-    {
-      "match": "^default$",
-      "brainFamily": "auto",
-      "tier": "unknown",
-      "grade": "C",
-      "maxComplexity": "low",
-      "intelligence": 40.0,
-      "tendencies": {
-        "reasoning": 40.0,
-        "coding": 40.0,
-        "writing": 40.0,
-        "search": 40.0
-      },
-      "strengths": []
-    }
-  ],
   "policies": {
     "forbiddenDrivers": [],
     "forbiddenCliIds": [],
@@ -579,7 +175,6 @@
     "maxParallel": {
       "readonly": 10,
       "write": 6,
-      "advisor": 1,
       "localBatch": 2
     },
     "perProviderMaxParallel": {
@@ -587,21 +182,18 @@
       "limited": 2
     },
     "allowSameVendorParallel": true,
-    "retryCooldownSeconds": {
-      "transient": 300,
-      "quota": 14400
+    "circuitBreaker": {
+      "transientSeconds": 180,
+      "quotaBackoffSeconds": [900, 1800, 3600, 7200],
+      "maxCooldownSeconds": 86400,
+      "canaryLeaseSeconds": 120,
+      "trackRecordHalfLifeDays": 7
     },
     "defaultMaxRounds": {
       "advise": 1,
       "investigate": 1,
       "build": 2,
       "review": 2
-    },
-    "adaptiveLearning": {
-      "enabled": true,
-      "minCallsForDemotion": 3,
-      "failureRateDemotionThreshold": 0.5,
-      "consecutiveFailuresDemotion": 2
     },
     "projectProfileAllowedKeys": [
       "schema",
@@ -624,791 +216,25 @@
       "DECISIONS.md",
       "INDEX.md",
       "LOG.md",
-      "publish.json",
-      "reader.css"
+      "CHANGELOG.md",
+      "MEMORY.md"
     ]
   },
   "localEndpoints": [
     {
-      "id": "ollama",
-      "name": "Ollama Local",
-      "kind": "ollama",
       "url": "http://127.0.0.1:11434",
+      "kind": "ollama",
       "probeTimeoutSec": 0.4
     },
     {
-      "id": "lmstudio",
-      "name": "LM Studio Local",
-      "kind": "openai",
       "url": "http://127.0.0.1:1234",
+      "kind": "openai",
       "probeTimeoutSec": 0.4
     }
   ],
-  "roles": {
-    "coordinator": {
-      "title": "唯一主控与全栈主脑",
-      "access": "write",
-      "complexity": "high",
-      "primaryTrait": "reasoning",
-      "capabilityTags": ["reasoning", "planning", "fullstack"],
-      "candidates": [
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-neon",
-          "options": {
-            "thought_level": "xhigh"
-          },
-          "lightOptions": {
-            "thought_level": "high"
-          },
-          "label": "AGY Gemini 4 Neon (XHigh)"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-opus-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "label": "Claude Opus 5.5"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.3-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "label": "Codex 6.3 Astra"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "label": "Codex 6.2 Astra"
-        }
-      ]
-    },
-    "advisor": {
-      "title": "高复杂度精锐督导与规划顾问",
-      "access": "read",
-      "complexity": "high",
-      "primaryTrait": "reasoning",
-      "maxConcurrent": 1,
-      "preferHeterogeneous": true,
-      "capabilityTags": ["reasoning", "architecture", "review"],
-      "sameBrainDisclosure": "主督导额尽/受限，本次已无感降级为独立主控同脑上下文完成二视角审查（异源独立性下降）；如属高风险不可逆决策，建议补派异源复核或明示分歧交用户拍板。",
-      "candidates": [
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "claude-opus-5-5",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "heterogeneous": true,
-          "sameBrainFallback": false,
-          "label": "AGY-Claude Opus 5.5"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-opus-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "lightOptions": {
-            "effort": "medium"
-          },
-          "heterogeneous": true,
-          "sameBrainFallback": false,
-          "label": "Claude Opus 5.5"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.3-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "heterogeneous": true,
-          "sameBrainFallback": false,
-          "label": "Codex 6.3 Astra（异源督导）"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "heterogeneous": true,
-          "sameBrainFallback": false,
-          "label": "Codex 6.2 Astra（异源督导）"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-neon",
-          "options": {
-            "thought_level": "xhigh"
-          },
-          "lightOptions": {
-            "thought_level": "high"
-          },
-          "heterogeneous": false,
-          "sameBrainFallback": true,
-          "label": "AGY Gemini 4 Neon（同脑降级）"
-        }
-      ]
-    },
-    "builder-fast": {
-      "title": "敏捷工程、脚本工具、单测与分域快查",
-      "access": "write",
-      "complexity": "medium",
-      "primaryTrait": "coding",
-      "preferFastTier": true,
-      "capabilityTags": ["coding", "fast"],
-      "candidates": [
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-sol",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "label": "Codex Sol"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.3-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "label": "Codex 6.3 Astra (High)"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "label": "Codex 6.2 Astra (High)"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-opus-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "lightOptions": {
-            "effort": "medium"
-          },
-          "label": "Claude Opus 5.5"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-sonnet-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "label": "Claude Sonnet 5.5"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "claude-sonnet-5-5",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY-Claude Sonnet 5.5"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-hydrogen",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Hydrogen"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-carbon",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Carbon"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-neon",
-          "options": {
-            "thought_level": "high"
-          },
-          "label": "AGY Gemini 4 Neon"
-        }
-      ]
-    },
-    "builder-deep": {
-      "title": "底层源码排雷、复杂重构与定量仿真",
-      "access": "write",
-      "complexity": "high",
-      "primaryTrait": "coding",
-      "capabilityTags": ["coding", "deep"],
-      "candidates": [
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.3-astra",
-          "options": {
-            "reasoningEffort": "max"
-          },
-          "lightOptions": {
-            "reasoningEffort": "high"
-          },
-          "label": "Codex 6.3 Astra (Max)"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-astra",
-          "options": {
-            "reasoningEffort": "max"
-          },
-          "lightOptions": {
-            "reasoningEffort": "high"
-          },
-          "label": "Codex 6.2 Astra (Max)"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-sol",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "label": "Codex Sol (High)"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-opus-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "label": "Claude Opus 5.5"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "claude-opus-5-5",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY-Claude Opus 5.5"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-neon",
-          "options": {
-            "thought_level": "xhigh"
-          },
-          "lightOptions": {
-            "thought_level": "high"
-          },
-          "label": "AGY Gemini 4 Neon (XHigh)"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-carbon",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Carbon (High)"
-        }
-      ]
-    },
-    "writer": {
-      "title": "长文档独立精修与高质量编撰",
-      "access": "write",
-      "complexity": "high",
-      "primaryTrait": "writing",
-      "capabilityTags": ["writing", "planning"],
-      "candidates": [
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-neon",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Neon (High)"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-carbon",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Carbon (High)"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "claude-opus-5-5",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY-Claude Opus 5.5"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-opus-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "lightOptions": {
-            "effort": "medium"
-          },
-          "label": "Claude Opus 5.5"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-sonnet-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "label": "Claude Sonnet 5.5"
-        }
-      ]
-    },
-    "scanner": {
-      "title": "轻快多文档并行检索与交叉核对",
-      "access": "read",
-      "complexity": "low",
-      "primaryTrait": null,
-      "preferFastTier": true,
-      "capabilityTags": ["fast", "reading"],
-      "candidates": [
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-carbon",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Carbon"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-neon",
-          "options": {
-            "thought_level": "high"
-          },
-          "label": "AGY Gemini 4 Neon"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-sol",
-          "options": {
-            "reasoningEffort": "medium"
-          },
-          "label": "Codex Sol (Medium)"
-        }
-      ]
-    },
-    "local-worker": {
-      "title": "本机零 Token 苦力位（批量初筛、摘要降噪、分类打标、定时预处理）",
-      "access": "read",
-      "complexity": "low",
-      "primaryTrait": null,
-      "costClass": "zero-token",
-      "transport": "local",
-      "fallbackRole": "scanner",
-      "draftNotice": "本地零 Token 模型初筛结果，关键结论须由线上高智力主控核验定稿。",
-      "capabilityTags": ["local", "zero-token", "batch"],
-      "candidates": []
-    },
-    "researcher": {
-      "title": "高复杂全网深度调研、财报/研报取证与多源综合",
-      "access": "read",
-      "complexity": "high",
-      "primaryTrait": "search",
-      "requiresWebTool": true,
-      "preferHeterogeneous": false,
-      "capabilityTags": ["search", "web-deep", "reasoning"],
-      "candidates": [
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-neon",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Neon（Google Search 原生深研）"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-carbon",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Carbon（高并发深研）"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-hydrogen",
-          "options": {
-            "thought_level": "high"
-          },
-          "label": "AGY Gemini 4 Hydrogen"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-opus-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "lightOptions": {
-            "effort": "medium"
-          },
-          "label": "Claude Opus 5.5"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.3-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "label": "Codex 6.3 Astra（兜底深研）"
-        }
-      ]
-    },
-    "scout-global": {
-      "title": "海外前沿情报、实时社媒与毒舌红队",
-      "access": "read",
-      "complexity": "medium",
-      "primaryTrait": "search",
-      "fallbackToCoordinatorSearch": true,
-      "capabilityTags": ["search", "social", "redteam"],
-      "candidates": [
-        {
-          "provider": "grok",
-          "cliId": "grok",
-          "model": "grok-4.7",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "hasXTools": true,
-          "label": "Grok 4.7（原生）"
-        },
-        {
-          "provider": "cursor",
-          "cliId": "cursor-grok",
-          "model": "grok-4.7",
-          "options": {
-            "reasoning_effort": "high",
-            "contextWindow": "500k",
-            "fastMode": true
-          },
-          "lightOptions": {
-            "reasoning_effort": "medium",
-            "contextWindow": "256k",
-            "fastMode": true
-          },
-          "hasXTools": false,
-          "label": "Grok 4.7（Cursor / Grok Build 通道）"
-        }
-      ]
-    },
-    "scout-cn": {
-      "title": "国内中文社区与国产生态一手检索",
-      "access": "read",
-      "complexity": "medium",
-      "primaryTrait": "search",
-      "maxRetries": 0,
-      "fallbackToCoordinatorSearch": true,
-      "capabilityTags": ["search", "cn"],
-      "candidates": [
-        {
-          "provider": "kimi",
-          "driverHints": [
-            "kimi",
-            "acpRegistry"
-          ],
-          "cliId": "kimi",
-          "model": "k3d1-agent",
-          "options": {
-            "mode": "default",
-            "thinking": "high"
-          },
-          "lightOptions": {
-            "mode": "default",
-            "thinking": "low"
-          },
-          "label": "Kimi Code (k3d1-agent)"
-        },
-        {
-          "provider": "kimi",
-          "driverHints": [
-            "kimi",
-            "acpRegistry"
-          ],
-          "cliId": "kimi",
-          "model": "kimi-code/k3.1-pro",
-          "options": {
-            "mode": "default",
-            "thinking": "high"
-          },
-          "lightOptions": {
-            "mode": "default",
-            "thinking": "low"
-          },
-          "label": "Kimi Code (K3.1 Pro)"
-        },
-        {
-          "provider": "kimi",
-          "driverHints": [
-            "kimi",
-            "acpRegistry"
-          ],
-          "cliId": "kimi",
-          "model": "kimi-code/k3",
-          "options": {
-            "mode": "default",
-            "thinking": "high"
-          },
-          "lightOptions": {
-            "mode": "default",
-            "thinking": "low"
-          },
-          "label": "Kimi Code (K3)"
-        },
-        {
-          "provider": "kimi",
-          "driverHints": [
-            "kimi",
-            "acpRegistry"
-          ],
-          "cliId": "kimi",
-          "model": "k3-agent",
-          "options": {
-            "mode": "default",
-            "thinking": "high"
-          },
-          "label": "Kimi Code (k3-agent)"
-        }
-      ]
-    },
-    "reviewer-eng": {
-      "title": "工程改动与底座硬伤审查",
-      "access": "read",
-      "complexity": "high",
-      "primaryTrait": "coding",
-      "preferHeterogeneous": true,
-      "capabilityTags": ["coding", "review"],
-      "sameBrainDisclosure": "无可用异源工程审校模型，本次已切换为同脑干净上下文审查（异源独立性下降）。",
-      "candidates": [
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.3-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "label": "Codex 6.3 Astra (High)"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-astra",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "label": "Codex 6.2 Astra (High)"
-        },
-        {
-          "provider": "codex",
-          "cliId": "codex",
-          "model": "gpt-6.2-sol",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "label": "Codex Sol (High)"
-        },
-        {
-          "provider": "claudeAgent",
-          "cliId": "claude",
-          "model": "claude-opus-5-5",
-          "options": {
-            "effort": "high"
-          },
-          "label": "Claude Opus 5.5"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "claude-opus-5-5",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY-Claude Opus 5.5"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-neon",
-          "options": {
-            "thought_level": "xhigh"
-          },
-          "lightOptions": {
-            "thought_level": "high"
-          },
-          "label": "AGY Gemini 4 Neon (XHigh)"
-        },
-        {
-          "provider": "antigravity",
-          "cliId": "antigravity",
-          "model": "gemini-4-carbon",
-          "options": {
-            "thought_level": "high"
-          },
-          "lightOptions": {
-            "thought_level": "medium"
-          },
-          "label": "AGY Gemini 4 Carbon (High)"
-        }
-      ]
-    },
-    "reviewer-red": {
-      "title": "毒舌红队与极端反例压测",
-      "access": "read",
-      "complexity": "medium",
-      "primaryTrait": "reasoning",
-      "preferHeterogeneous": true,
-      "capabilityTags": ["redteam", "review"],
-      "sameBrainDisclosure": "无可用异源红队模型，本次已切换为同脑干净上下文反例压测（异源独立性下降）。",
-      "candidates": [
-        {
-          "provider": "grok",
-          "cliId": "grok",
-          "model": "grok-4.7",
-          "options": {
-            "reasoningEffort": "high"
-          },
-          "lightOptions": {
-            "reasoningEffort": "medium"
-          },
-          "hasXTools": true,
-          "label": "Grok 4.7（原生红队）"
-        },
-        {
-          "provider": "cursor",
-          "cliId": "cursor-grok",
-          "model": "grok-4.7",
-          "options": {
-            "reasoning_effort": "high",
-            "contextWindow": "500k",
-            "fastMode": true
-          },
-          "lightOptions": {
-            "reasoning_effort": "medium",
-            "contextWindow": "256k",
-            "fastMode": true
-          },
-          "hasXTools": false,
-          "label": "Grok 4.7（Cursor / Grok Build 红队）"
-        }
-      ]
-    }
+  "localPreferences": {
+    "preferTiers": ["large", "medium", "small"],
+    "offloadMinItems": 3
   },
   "cliCatalog": [
     {
@@ -1416,9 +242,7 @@
       "short": "AGY",
       "name": "Google Antigravity CLI",
       "kind": "agy",
-      "find": [
-        "agy"
-      ],
+      "find": ["agy"],
       "paths": [
         "~/.local/bin/agy.cmd",
         "~/.local/bin/agy.exe",
@@ -1430,178 +254,115 @@
       "short": "Codex",
       "name": "OpenAI Codex CLI",
       "kind": "codex",
-      "find": [
-        "codex"
-      ],
+      "find": ["codex"],
       "paths": [
         "~/.local/bin/codex.cmd",
         "~/AppData/Roaming/npm/codex.cmd",
         "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
       ],
-      "login": [
-        "login"
-      ]
+      "login": ["login"]
     },
     {
       "id": "claude",
       "short": "Claude",
       "name": "Claude Code CLI",
       "kind": "claude",
-      "find": [
-        "claude"
-      ],
+      "find": ["claude"],
       "paths": [
         "~/.local/bin/claude.exe",
         "~/.claude/local/claude",
         "~/AppData/Roaming/npm/claude.cmd"
       ],
-      "login": [
-        "auth",
-        "login"
-      ]
+      "login": ["auth", "login"]
     },
     {
       "id": "grok",
       "short": "Grok",
       "name": "xAI Grok CLI",
       "kind": "grok",
-      "find": [
-        "grok"
-      ],
-      "paths": [
-        "~/bin/grok.exe",
-        "~/bin/grok",
-        "~/.grok/bin/grok"
-      ],
-      "login": [
-        "login"
-      ]
+      "find": ["grok"],
+      "paths": ["~/bin/grok.exe", "~/bin/grok", "~/.grok/bin/grok"],
+      "login": ["login"]
     },
     {
       "id": "cursor-grok",
       "short": "Cursor",
       "name": "Cursor Agent CLI",
       "kind": "cursor",
-      "find": [
-        "cursor-agent"
-      ],
-      "paths": [
-        "~/.local/bin/cursor-agent.cmd",
-        "~/.local/bin/cursor-agent"
-      ]
+      "find": ["cursor-agent"],
+      "paths": ["~/.local/bin/cursor-agent.cmd", "~/.local/bin/cursor-agent"]
     },
     {
       "id": "kimi",
       "short": "Kimi",
       "name": "Kimi Code CLI",
       "kind": "kimi",
-      "find": [
-        "kimi"
-      ],
-      "paths": [
-        "~/.kimi-code/bin/kimi.exe",
-        "~/.kimi-code/bin/kimi"
-      ],
-      "acpArgs": [
-        "acp"
-      ],
-      "login": [
-        "login"
-      ]
+      "find": ["kimi"],
+      "paths": ["~/.kimi-code/bin/kimi.exe", "~/.kimi-code/bin/kimi"],
+      "acpArgs": ["acp"],
+      "login": ["login"]
     },
     {
       "id": "gemini",
       "short": "Gemini CLI",
       "name": "Gemini CLI（ACP）",
       "kind": "acp",
-      "find": [
-        "gemini"
-      ],
-      "args": [
-        "--acp"
-      ]
+      "find": ["gemini"],
+      "args": ["--acp"]
     },
     {
       "id": "opencode",
       "short": "OpenCode",
       "name": "OpenCode（ACP）",
       "kind": "acp",
-      "find": [
-        "opencode"
-      ],
+      "find": ["opencode"],
       "paths": [
         "~/.opencode/bin/opencode",
         "~/.opencode/bin/opencode.exe",
         "~/.local/bin/opencode",
         "~/.local/bin/opencode.exe"
       ],
-      "args": [
-        "acp"
-      ]
+      "args": ["acp"]
     },
     {
       "id": "qwen",
       "short": "Qwen Code",
       "name": "Qwen Code（ACP）",
       "kind": "acp",
-      "find": [
-        "qwen"
-      ],
-      "args": [
-        "--acp"
-      ]
+      "find": ["qwen"],
+      "args": ["--acp"]
     },
     {
       "id": "dsh",
       "short": "DeepSeek",
       "name": "DeepSeek Harness（ACP）",
       "kind": "acp",
-      "find": [
-        "dsh"
-      ],
-      "paths": [
-        "~/.local/bin/dsh",
-        "~/.local/bin/dsh.cmd",
-        "~/.local/bin/dsh.exe"
-      ],
-      "args": [
-        "--profile",
-        "acp"
-      ]
+      "find": ["dsh"],
+      "paths": ["~/.local/bin/dsh", "~/.local/bin/dsh.cmd", "~/.local/bin/dsh.exe"],
+      "args": ["--profile", "acp"]
     },
     {
       "id": "codebuddy",
       "short": "CodeBuddy",
       "name": "CodeBuddy（ACP）",
       "kind": "acp",
-      "find": [
-        "codebuddy",
-        "cbc"
-      ],
-      "args": [
-        "--acp"
-      ]
+      "find": ["codebuddy", "cbc"],
+      "args": ["--acp"]
     },
     {
       "id": "hermes",
       "short": "Hermes",
       "name": "Hermes Agent（ACP）",
       "kind": "acp",
-      "find": [
-        "hermes"
-      ],
-      "args": [
-        "acp"
-      ]
+      "find": ["hermes"],
+      "args": ["acp"]
     },
     {
       "id": "pi",
       "short": "pi",
       "name": "pi（ACP）",
       "kind": "acp",
-      "find": [
-        "pi-acp"
-      ],
+      "find": ["pi-acp"],
       "args": []
     }
   ]

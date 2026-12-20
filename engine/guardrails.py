@@ -35,6 +35,12 @@ def _status(root):
     return _git(root, "status", "--porcelain", "-uall", "-z").stdout
 
 
+def snapshot_root(folder):
+    """Return the authoritative coordinate root used by snapshot() (git toplevel if in git, else folder)."""
+    resolved = Path(folder).resolve(strict=True)
+    return _git_root(resolved) or resolved
+
+
 def detect_workspace_kind(folder):
     folder = Path(folder).resolve(strict=True)
     root = _git_root(folder)
@@ -91,7 +97,15 @@ def snapshot(folder, scope_paths=None):
             if "R" in flags or "C" in flags:
                 old = os.fsdecode(next(entries))
                 files[old] = ["source", _metadata(root / old)]
-        return {"kind": "git", "root": str(root), "head": head.stdout.decode().strip(), "files": files}
+        # Independently snapshot .aox/ metadata (including gitignored files like .aox/run.log)
+        aox_files = {}
+        seen_aox = set()
+        for base in (root, folder):
+            aox_dir = base / ".aox"
+            if aox_dir.exists() and str(aox_dir) not in seen_aox:
+                seen_aox.add(str(aox_dir))
+                _inventory(aox_dir, root, aox_files)
+        return {"kind": "git", "root": str(root), "head": head.stdout.decode().strip(), "files": files, "aoxFiles": aox_files}
     paths = [folder / relative_name(p) for p in scope_paths] if scope_paths else [folder]
     for path in paths:
         if not path.resolve().is_relative_to(folder):
@@ -104,7 +118,10 @@ def changed_paths(before, after):
     if any(before.get(k) != after.get(k) for k in ("kind", "root", "head")):
         return ["<workspace baseline>"]
     a, b = before["files"], after["files"]
-    return sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+    diff = {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
+    aa, ba = before.get("aoxFiles") or {}, after.get("aoxFiles") or {}
+    diff |= {k for k in aa.keys() | ba.keys() if aa.get(k) != ba.get(k)}
+    return sorted(diff)
 
 
 def collect_diff(folder, diff_base=None, project_profile=None):

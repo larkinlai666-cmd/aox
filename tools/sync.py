@@ -7,13 +7,13 @@ import stat
 import sys
 from pathlib import Path
 
-from . import ROOT
-from .guardrails import cloud_placeholder
-from .project_profile import relative_name
-from .state import atomic_json, atomic_write, file_lock, state_dir
+from engine import ROOT
+from engine.guardrails import cloud_placeholder
+from engine.project_profile import relative_name
+from engine.state import atomic_json, atomic_write, file_lock, state_dir
 
 FILES = {"SKILL.md", "README.md", "LICENSE"}
-TREES = {"registry", "modes", "engine", "bin", "presets"}
+TREES = {"registry", "modes", "engine", "tools", "bin", "presets"}
 EXCLUDE = {"__pycache__", ".git", ".github", "tests", "node_modules", ".venv"}
 MANIFEST = ".aox-sync-manifest.json"
 LEGACY_V3_FILES = (

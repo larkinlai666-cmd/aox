@@ -1,1044 +1,911 @@
-"""Local dispatch and bounded fan-out. The registry owns model selection."""
-import concurrent.futures
-from contextlib import contextmanager, nullcontext
+"""Unified task-contract executor for CLI, ACP, and local HTTP transports.
+
+Hard invariants:
+  - Strict schema validation on contract types (target, writePaths, taskNature, allowLocalCritical).
+  - Upfront primary-target identity & policy validation (never masked by fallbacks).
+  - Executes ONLY explicit targets (+ optional explicit fallbacks) with exact per-shard workspace
+    auditing (serializing shared-root writable folders so cross-shard writes are NEVER masked).
+  - Hard monotonic deadlines across root lock, slot wait, snapshots, execution, and fallbacks.
+  - Holds concurrency slot & half-open canary lease UNTIL AFTER audit and symmetric event write.
+"""
 import json
+import math
 import os
 import re
 import subprocess
-import tempfile
 import threading
 import time
-import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from . import guardrails
+from . import guardrails, modes, project_profile, transport_acp, transport_local
 from .local_config import BLOCKING_STATUSES, interface_status, read_local_config
-from .modes import compose_prompt, load_modes
-from .project_profile import is_protected_read_file, is_readonly_path, is_shared_ledger, load_profile, relative_name
-from .registry import PolicyError, candidates, check_policy, discover_clis, load_registry
-from .state import (
-    cooling,
-    parse_retry_after_seconds,
-    read_machine_profile,
-    read_state,
-    record_outcome,
-    record_round,
-    set_cooldown,
+from .registry import (
+    PolicyError,
+    canonical_channel,
+    check_policy,
+    discover_clis,
+    effective_traits,
+    find_cli_row,
+    infer_brain_family,
+    load_registry,
 )
-from . import transport_local
-from .transport_acp import kill_tree, run_acp, start_process
-
-
-_STRUCTURED_PREFIX_RE = re.compile(
-    r"^\s*(?:error|api\s+error|fatal|exception|http(?:\s+error)?\s*\d{3}|status(?:\s+code)?\s*[:=(]?\s*\d{3}|429\b"
-    r"|resource_exhausted|rate[ -]?limit|usage\s+limit|weekly\s+limit|5-?hour\s+limit|quota\b|too\s+many\s+requests"
-    r"|insufficient_quota|service\s+quota|credit\s+balance\s+is\s+too\s+low|out\s+of\s+credits|billing\s+(?:hard\s+)?limit"
-    r"|you(?:'ve|\s+have)\s+(?:hit|reached|exceeded|exhausted)\s+your"
-    r"|your\s+(?:[\w-]+\s+){0,3}(?:quota|usage\s+limit|weekly\s+limit|5-?hour\s+limit|rate\s+limit|credit\s+balance)"
-    r"|额度|配额|请求过于频繁)",
-    re.I,
+from .state import (
+    acquire_canary_lease,
+    breaker_status,
+    read_state,
+    record_event,
+    release_canary_lease,
 )
 
 _PROVIDER_QUOTA_LINE_RE = re.compile(
-    r"(?:"
-    r"(?:http(?:\s+error)?|status(?:\s+code)?|code|error)\s*[:=(\[]?\s*429\b|\[429\b|\b429\s+too\s+many"
-    r"|insufficient_quota|resource_exhausted|too\s+many\s+requests"
-    r"|rate[ -]?limit\s*(?:exceeded|reached|hit|error|:)"
-    r"|usage\s+limit\s*(?:exceeded|reached|hit|:)"
-    r"|(?:you(?:'ve|\s+have)|account)\s+(?:hit|reached|exceeded|exhausted)\s+(?:your\s+)?(?:[\w-]+\s+){0,3}(?:quota|usage\s+limit|weekly\s+limit|5-?hour\s+limit|rate\s+limit|limit)"
-    r"|(?:your|service|api)\s+(?:[\w-]+\s+){0,2}(?:quota|usage\s+limit|weekly\s+limit|5-?hour\s+limit|rate\s+limit)\s+(?:has\s+been\s+)?(?:exceeded|exhausted|reached)"
-    r"|quota\s+(?:exceeded|exhausted)|service\s+quota"
-    r"|credit\s+balance\s+is\s+too\s+low|out\s+of\s+credits|billing\s+(?:hard\s+)?limit\s+reached"
-    r"|(?:额度|配额)\s*(?:已用完|已耗尽|耗尽|不足|达上限)|请求过于频繁"
-    r")",
+    r"(?:quota[\s_-]*exceeded|insufficient[\s_-]*quota|usage[\s_-]*limit(?:\s+(?:reached|exceeded))?|"
+    r"rate[\s_-]*limit(?:[\s_-]*exceeded|\s+reached)?|too\s+many\s+requests|"
+    r"http[\s/:_-]*429\b|status(?:\s+code)?\s*[:=]?\s*429\b|\b429\s+too\s+many\s+requests|"
+    r"credit\s+balance\s+is\s+too\s+low|hit\s+your\s+(?:5-hour|weekly|daily|usage|plan|rate)\s+limit|"
+    r"out\s+of\s+(?:usage\s+)?(?:credits|quota)|billing\s+hard\s+limit|额度(?:不足|耗尽|已用完|达上限))",
     re.I,
 )
-
-_QUOTA_JSON_TYPES = frozenset({
-    "rate_limit_error", "insufficient_quota", "quota_exceeded", "resource_exhausted", "too_many_requests",
+_QUOTA_CONTEXT_PREFIX_RE = re.compile(
+    r"^(?:\[?\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}[^\]]*\]?\s*)?"
+    r"(?:api[\s_-]*error|provider[\s_-]*error|http[\s_-]*error|rate[\s_-]*limit[\s_-]*error|"
+    r"quota[\s_-]*error|openai[\s_-]*error|anthropic[\s_-]*error|codex[\s_-]*error|"
+    r"error|fatal|exception|http\s+\d{3}|status(?:\s+code)?\s*[:=]?\s*\d{3}|"
+    r"you(?:'ve|\s+have)\s+(?:reached|hit|exceeded)|your\s+(?:credit\s+balance|quota|usage\s+limit)|"
+    r"rate[\s_-]*limit|too\s+many\s+requests|insufficient[\s_-]*quota|quota[\s_-]*exceeded)\b",
+    re.I,
+)
+_JSON_QUOTA_TYPES = frozenset({
+    "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "usage_limit_reached",
 })
-
-
-def _json_error_kind(env):
-    """Classify a parsed JSON {"error": ...} envelope strictly by provider error fields/message."""
-    if not isinstance(env, dict) or not env.get("error"):
-        return None, ""
-    err = env["error"]
-    if isinstance(err, dict):
-        code_val = err.get("code")
-        status_val = err.get("status")
-        type_val = str(err.get("type") or err.get("error_type") or "").strip().casefold()
-        msg = str(err.get("message") or "").strip()
-        if (
-            code_val in (429, "429")
-            or status_val in (429, "429", "RESOURCE_EXHAUSTED", "resource_exhausted")
-            or type_val in _QUOTA_JSON_TYPES
-            or _PROVIDER_QUOTA_LINE_RE.search(msg)
-        ):
-            return "quota", msg or json.dumps(err, ensure_ascii=False)
-        if code_val in (502, 503, 529, "502", "503", "529") or _TRANSIENT_ERR_RE.search(msg):
-            return "transient", msg or json.dumps(err, ensure_ascii=False)
-        return None, ""
-    if isinstance(err, str):
-        if _PROVIDER_QUOTA_LINE_RE.search(err):
-            return "quota", err.strip()
-        if _TRANSIENT_ERR_RE.search(err):
-            return "transient", err.strip()
-    return None, ""
-
-_LOOSE_NONZERO_QUOTA_RE = re.compile(
-    r"\b429\b|\bquota\b|rate[ -]?limit|usage\s+limit|weekly\s+limit|5-?hour\s+limit|too\s+many\s+requests"
-    r"|insufficient_quota|resource_exhausted|credit\s+balance|out\s+of\s+credits|billing\s+limit"
-    r"|额度|配额|请求过于频繁",
+_TRANSIENT_RE = re.compile(
+    r"(?:http[\s/:_-]*(?:502|503|504|529)\b|overloaded|service\s+unavailable|bad\s+gateway|"
+    r"gateway\s+timeout|connection\s+reset|temporarily\s+unavailable|econnreset)",
     re.I,
 )
 
-_TRANSIENT_ERR_RE = re.compile(r"\b(?:502|503|529)\b|overload|service unavailable|bad gateway", re.I)
+
+def _decode_stream(raw):
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
 
 
-def _decode_stream(val):
-    if isinstance(val, bytes):
-        return val.decode(errors="replace")
-    return str(val or "")
-
-
-def _find_structured_quota_line(text, *, max_tail_lines=None):
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if max_tail_lines is not None:
-        lines = lines[-max_tail_lines:]
-    for line in reversed(lines):
-        if line.startswith("{") and len(line) <= 1200:
-            try:
-                env = json.loads(line)
-                jkind, jmsg = _json_error_kind(env)
-                if jkind == "quota":
-                    return jmsg
-            except ValueError:
-                pass
-        if _STRUCTURED_PREFIX_RE.search(line) and _PROVIDER_QUOTA_LINE_RE.search(line):
-            return line
+def _json_quota_line(line):
+    text = line.strip()
+    if not text.startswith("{") or not text.endswith("}"):
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    err = obj.get("error")
+    if isinstance(err, dict):
+        etype = str(err.get("type") or err.get("code") or "").strip().casefold()
+        status = err.get("status") or obj.get("status")
+        msg = str(err.get("message") or "")
+        if etype in _JSON_QUOTA_TYPES or status == 429 or _PROVIDER_QUOTA_LINE_RE.search(msg):
+            return msg or text
+    elif isinstance(err, str) and obj.get("status") == 429:
+        return err
+    if obj.get("code") == 429 or (isinstance(obj.get("message"), str) and _PROVIDER_QUOTA_LINE_RE.search(obj["message"])):
+        return str(obj.get("message") or text)
     return None
 
 
-def _find_matching_line(text, pattern):
-    for raw_line in reversed(text.splitlines()):
-        line = raw_line.strip()
-        if line and pattern.search(line):
-            return line
-    return None
+def classify_error(code, output, stderr="", *, is_timeout=False):
+    """Return (outcome, matched_line, structured_provider_signal) or (None, '', False)."""
+    if code == 0 and not is_timeout:
+        return None, "", False
+    err_tail = (stderr or "")[-2048:]
+    lines = [ln.strip() for ln in err_tail.splitlines() if ln.strip()]
+    if not lines and not is_timeout:
+        lines = [ln.strip() for ln in (output or "")[-1024:].splitlines() if ln.strip()]
 
-
-def error_detail(code, stdout, stderr="", *, is_timeout=False):
-    """Classify provider failure into (kind, matched_line, structured).
-
-    `structured=True` is reserved for non-zero JSON error envelopes and anchored provider error lines so
-    normal prose, exitCode=0 envelopes, or tool stdout/stderr during timeouts can never trip channel-wide cooldowns.
-    """
-    out_s = str(stdout or "").strip()
-    err_s = str(stderr or "").strip()
+    for ln in reversed(lines):
+        j_msg = _json_quota_line(ln)
+        if j_msg:
+            return "quota", j_msg, True
+        if _QUOTA_CONTEXT_PREFIX_RE.match(ln) and _PROVIDER_QUOTA_LINE_RE.search(ln):
+            return "quota", ln, True
 
     if is_timeout:
-        tail = err_s[-2048:] if err_s else (out_s[-1024:] if len(out_s) <= 1200 else "")
-        if not tail:
-            return None, "", False
-        # Inspect only the final few non-empty lines so earlier test/command output in stderr cannot masquerade
-        # as a provider hang error.
-        line = _find_structured_quota_line(tail, max_tail_lines=3)
-        if line:
-            return "quota", line, True
-        return None, "", False
+        return "timeout", "", False
 
-    # Unwrap short JSON error envelope even when CLI exited 0, but keep exitCode=0 strictly model-scoped
-    # (`structured=False`) so model-authored JSON answers can never trip a channel-wide circuit breaker.
-    orig_code = code
-    body = (err_s + "\n" + out_s).strip()
-    if not orig_code and len(body) <= 1200 and body.startswith("{"):
-        try:
-            envelope = json.loads(body)
-            jkind, jmsg = _json_error_kind(envelope)
-            if jkind:
-                return jkind, jmsg, False
-            return None, "", False
-        except ValueError:
-            pass
-
-    if not orig_code:
-        # Strict guard on exitCode=0: ignore long answers or prose discussing quota/limits.
-        if len(body) > 300:
-            return None, "", False
-        non_empty = [ln.strip() for ln in body.splitlines() if ln.strip()]
-        if not non_empty or len(non_empty) > 4:
-            return None, "", False
-        first = non_empty[0]
-        if _STRUCTURED_PREFIX_RE.search(first) and _PROVIDER_QUOTA_LINE_RE.search(first):
-            return "quota", first, False
-        if _STRUCTURED_PREFIX_RE.search(first) and _TRANSIENT_ERR_RE.search(first):
-            return "transient", first, False
-        return None, "", False
-
-    # Exit code != 0: prefer structured provider error lines from stderr tail, then stdout tail.
-    for chunk in (err_s[-2048:], out_s[-2048:]):
-        if not chunk:
-            continue
-        line = _find_structured_quota_line(chunk)
-        if line:
-            return "quota", line, True
-
-    # Unstructured non-zero fallback: keep cooldown model-scoped (structured=False).
-    for chunk in (err_s[-2048:], out_s[-600:] if len(out_s) <= 600 else ""):
-        if not chunk:
-            continue
-        line = _find_matching_line(chunk, _LOOSE_NONZERO_QUOTA_RE)
-        if line:
-            return "quota", line, False
-
-    for chunk in (err_s[-2048:], out_s[-2048:]):
-        if not chunk:
-            continue
-        line = _find_matching_line(chunk, _TRANSIENT_ERR_RE)
-        if line:
-            return "transient", line, False
-    return None, "", False
+    for ln in reversed(lines):
+        if _PROVIDER_QUOTA_LINE_RE.search(ln):
+            return "quota", ln, False
+    for ln in reversed(lines):
+        if _TRANSIENT_RE.search(ln):
+            return "transient", ln, False
+    return "error", (lines[-1] if lines else ""), False
 
 
-def error_kind(code, stdout, stderr=""):
-    kind, _, _ = error_detail(code, stdout, stderr)
-    return kind
+def _classify_rpc_error(exc):
+    """Inspect ACP RpcError directly (code + full untrimmed JSON) before falling back to line matching."""
+    raw = str(exc)
+    if getattr(exc, "code", None) == 429:
+        j_msg = _json_quota_line(raw)
+        return "quota", (j_msg or raw), True
+    j_msg = _json_quota_line(raw)
+    if j_msg:
+        return "quota", j_msg, True
+    det, line, structured = classify_error(1, "", raw)
+    return (det or "error"), line, structured
 
 
-WEB_RESEARCH_ROLES = frozenset({"researcher", "scout-global", "scout-cn"})
-_CODE_FILE_RE = re.compile(
-    r"(?:^|[\s`'\"(])[\w./-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|c|cc|cpp|h|hpp|cs|rb|php|sh|ps1|json|ya?ml|toml|sql|css|html|md)\b",
-    re.I,
-)
-_CODE_FORENSICS_CN = (
-    "源码", "代码库", "单测", "测试失败", "报错", "堆栈", "重构", "脚本", "函数", "接口实现",
-)
-_CODE_FORENSICS_EN_RE = re.compile(
-    r"\b(?:unit\s+test|failing\s+test|pytest|unittest|stack\s*trace|traceback|exception|"
-    r"bug|diff|commit|git|repo|codebase|refactor|parser|function)\b",
-    re.I,
-)
-_OPEN_WEB_CN = (
-    "联网", "全网", "上网", "搜索", "查一下", "调研", "竞品", "市场", "财报", "研报", "行业",
-    "舆情", "情报", "原文链接", "官网", "最新动态", "价格",
-)
-_OPEN_WEB_EN_RE = re.compile(
-    r"\b(?:web\s+search|online|latest\s+news|earnings|financial\s+report|market\s+research|"
-    r"competitor|benchmark|source\s+url|citation)\b",
-    re.I,
-)
-
-
-def _infer_investigate_role(prompt, default_role):
-    text = str(prompt or "").strip()
-    if not text:
-        return default_role
-    low = text.casefold()
-    has_web = any(tok in low for tok in _OPEN_WEB_CN) or bool(_OPEN_WEB_EN_RE.search(text))
-    has_code = (
-        bool(_CODE_FILE_RE.search(text))
-        or any(tok in low for tok in _CODE_FORENSICS_CN)
-        or bool(_CODE_FORENSICS_EN_RE.search(text))
-    )
-    if has_web and not has_code:
-        return "researcher"
-    return default_role
-
-
-def _attach_web_tool_fields(target, role_spec, channel_label, prof):
-    from .planner import web_tool_disclosure
-    wt = prof.get("webTool", "unknown")
-    target["webTool"] = wt
-    wt_limited, wt_disc = web_tool_disclosure(role_spec, channel_label, wt)
-    if wt_limited:
-        target["webToolLimited"] = True
-    if wt_disc:
-        target["webToolDisclosure"] = wt_disc
-    return target
-
-
-def native_command(kind, executable, target, readonly, prompt, role=None):
-    model = target.get("model") if kind == "claude" else target["model"]
-    check_policy(load_registry(), kind, target.get("cliId", kind), model)
-    opts = target.get("options", {})
-    web_role = role in WEB_RESEARCH_ROLES
-    if kind == "claude":
-        args = [executable, "-p", "--output-format", "json"]
-        if model:
-            args.extend(["--model", model])
-        if opts.get("effort"):
-            args.extend(["--effort", opts["effort"]])
-        if readonly:
-            # Web-research roles explicitly allow read-only file + native WebSearch/WebFetch tools;
-            # non-research review/advise stays strictly toolless for zero side effects.
-            args.extend(["--tools", "Read,Grep,Glob,WebSearch,WebFetch" if web_role else ""])
-        return args, prompt
-    if kind == "codex":
-        args = [executable, *(["--search"] if web_role else []),
-                "exec", "-s", "read-only" if readonly else "workspace-write", "-m", model,
-                "--skip-git-repo-check"]
-        if opts.get("reasoningEffort"):
-            args.extend(["-c", "model_reasoning_effort=" + json.dumps(opts["reasoningEffort"])])
-        return [*args, "-"], prompt
-    if kind == "agy":
-        args = [executable, "--model", model, "--input-format", "stream-json", "--output-format", "stream-json"]
-        if readonly:
-            args.extend(["--mode", "plan"])
-        if opts.get("thought_level"):
-            args.extend(["--effort", opts["thought_level"]])
-        data = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
-        return args, data
-    if kind == "grok":
-        args = [executable, "--model", model, "--no-subagents", "--no-memory"]
-        if readonly:
-            args.extend(["--permission-mode", "plan"])
-        return [*args, "-p", prompt], None
-    if kind == "cursor":
-        return [executable, *(["--mode", "ask"] if readonly else []), "--model", model, "-p", prompt], None
-    if kind == "kimi":
-        return [executable, *(["--plan"] if readonly else []), "--model", model, "-p", prompt], None
-    raise ValueError(f"Unknown CLI kind {kind}")
-
-
-def execute(row, executable, target, folder, prompt, readonly, job):
-    kind = row["kind"]
-    if kind == "acp" or (kind == "kimi" and readonly):
-        args = ([executable, "--plan", *row["acpArgs"]] if kind == "kimi"
-                else [executable, *row.get("args", [])])
-        opts = target.get("options", {})
-        effort = next((opts[k] for k in ("thought_level", "reasoningEffort", "thinking") if k in opts), None)
-        return run_acp(args, folder, prompt, model=target["model"], effort=effort, readonly=readonly,
-                       session_id=job.get("sessionId"), timeout=job.get("timeout", 300),
-                       write_paths=job.get("owned", []), profile=job.get("profile"))
-    if job.get("sessionId"):
-        raise ValueError("Session continuation requires ACP")
-    argv, stdin = native_command(kind, executable, target, readonly, prompt, role=job.get("role"))
-    attachment = None
-    try:
-        # Windows batch shims reparse argv in cmd.exe. Keep all prompt text
-        # out of that shell, including quotes, percent expansions and newlines.
-        if os.name == "nt" and Path(executable).suffix.lower() in {".cmd", ".bat"} and stdin is None:
-            with tempfile.NamedTemporaryFile(prefix="aox-prompt-", suffix=".txt", delete=False) as f:
-                attachment = Path(f.name)
-                f.write(prompt.encode("utf-8"))
-            if re.search(r'[%!^&|<>"\r\n()]', str(attachment)):
-                raise PolicyError("Unsafe temporary path for Windows CLI shim")
-            argv[-1] = "Read and follow the UTF-8 task brief at " + str(attachment)
-        with start_process(argv, folder) as proc:
-            try:
-                out, err = proc.communicate(None if stdin is None else stdin.encode(), timeout=job.get("timeout", 300))
-            finally:
-                kill_tree(proc)
-        output, errors = out.decode(errors="replace").strip(), err.decode(errors="replace").strip()
-        code = proc.returncode
-        if kind == "claude":
-            try:
-                envelope = json.loads(output)
-            except ValueError:
-                envelope = {}
-            if isinstance(envelope, dict):
-                if envelope.get("is_error"):
-                    code = code or 1
-                if isinstance(envelope.get("result"), str):
-                    output = envelope["result"]
-        if kind == "agy":
-            for line in output.splitlines():
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(event, dict) and event.get("event") == "result":
-                    result = event["result"]
-                    output = result.get("response") or str(result.get("error", ""))
-                    if result.get("status") == "ERROR":
-                        code = code or 1
-        return {"exitCode": code, "output": output, "stderr": errors}
-    finally:
-        if attachment:
-            attachment.unlink(missing_ok=True)
-
-
-_ADVISOR_VENDOR_PREFIXES = frozenset({
-    "openai", "anthropic", "google", "gemini", "xai", "moonshot", "moonshotai",
-    "alibaba", "deepseek", "openrouter", "bedrock", "vertex", "antigravity",
-    "codex", "claude", "grok", "kimi", "cursor", "opencode", "dsh",
-})
-
-
-def _strip_vendor_prefix_only(model):
-    low = str(model or "").strip().casefold()
-    if "/" in low:
-        pfx, rest = low.split("/", 1)
-        if rest and pfx in _ADVISOR_VENDOR_PREFIXES:
-            return rest
-    return low
-
-
-def _is_registered_acp_advisor_model(registry, model):
-    low = str(model or "").strip().casefold()
-    stripped = _strip_vendor_prefix_only(model)
-    for cand in registry["roles"]["advisor"]["candidates"]:
-        cand_low = str(cand["model"]).strip().casefold()
-        if low == cand_low or stripped == cand_low:
-            return True
-    return False
-
-
-def _uses_acp_for_role(row, registry, role):
-    if not row:
-        return False
-    kind = row.get("kind")
-    readonly = registry["roles"][role]["access"] == "read"
-    return kind == "acp" or (kind == "kimi" and readonly)
-
-
-def _check_acp_advisor_registration(registry, catalog, role, cli_id, model):
-    row = catalog.get(cli_id)
-    if role != "advisor" or not _uses_acp_for_role(row, registry, role):
-        return
-    if not _is_registered_acp_advisor_model(registry, model):
-        raise PolicyError("ACP advisor requires a registered advisor model")
-
-
-def _enforce_explicit_capability_gate(registry, role, *, provider, driver, cli_id, model, local_cfg, metrics, allow_below_floor=False):
-    from .planner import passes_niche_gate, profile_model
-
-    spec = registry["roles"][role]
-    complexity = spec.get("complexity", "low")
-    prof = profile_model(
-        registry,
-        model=model,
-        provider=provider,
-        driver=driver,
-        cli_id=cli_id,
-        transport="cli",
-        local_config=local_cfg,
-        metrics=metrics,
-    )
-    unit = {**prof, "model": model, "provider": provider, "transport": "cli"}
-    if spec.get("requiresWebTool") and prof.get("webTool") == "disabled":
-        raise PolicyError(
-            f"{model} 当前通道已禁用联网检索工具（webTool=disabled），物理工具缺失不可通过 --force 绕过"
-        )
-    gate_ok, gate_reason = passes_niche_gate(registry, role, unit, local_config=local_cfg)
-    if not gate_ok and not allow_below_floor:
-        raise PolicyError(
-            f"{gate_reason}（显式指定模型不得绕过复杂度门禁；若确需越级执行请加 --force 或先用 aox config rate 校准能力）"
-        )
-    return prof, gate_ok, gate_reason
-
-
-def local_targets(job, registry, role, state, catalog, local_config=None, discovered=None):
-    local_cfg = read_local_config() if local_config is None else local_config
-    metrics = state["metrics"] if "metrics" in state else read_machine_profile()["metrics"]
-    raw_allow = job.get("allowBelowFloor", False)
-    if type(raw_allow) is not bool:
-        raise ValueError("allowBelowFloor must be a boolean")
-    allow_below = raw_allow
-    cli, model = job.get("cli"), job.get("model")
-    if cli:
-        if cli in registry["policies"]["forbiddenCliIds"]:
-            raise PolicyError("Forbidden CLI: " + cli)
-        row = catalog[cli]
-        provider = row.get("driverKind", row["kind"])
-        if model:
-            check_policy(registry, row["kind"], cli, model)
-            q_status, _, _ = interface_status(
-                local_cfg, provider=provider, driver=row["kind"],
-                cli_id=cli, model=model, registry=registry,
-            )
-            if q_status in BLOCKING_STATUSES:
-                return
-            prof, gate_ok, gate_reason = _enforce_explicit_capability_gate(
-                registry, role, provider=provider, driver=row["kind"], cli_id=cli,
-                model=model, local_cfg=local_cfg, metrics=metrics, allow_below_floor=allow_below,
-            )
-            _check_acp_advisor_registration(registry, catalog, role, cli, model)
-        if row["kind"] == "acp":
-            if not model or not re.fullmatch(r"[\w./:@+-]+", model):
-                raise PolicyError("An explicit ACP catalog model is required")
-            spec = registry["roles"][role]
-            matched = next((c for c in spec["candidates"] if c["model"] == model), {})
-            q_status, _, _ = interface_status(
-                local_cfg, provider=provider, driver=row["kind"],
-                cli_id=cli, model=model, registry=registry,
-            )
-            use_light = bool(job.get("light") or q_status == "limited")
-            options = matched.get("options", {})
-            target = {**matched, "cliId": cli, "model": model, "quotaStatus": q_status,
-                      "capabilityGrade": prof.get("grade"),
-                      "intelligence": prof.get("effectiveIntelligence"),
-                      "capabilityScore": prof.get("effectiveIntelligence"),
-                      "inclination": prof.get("inclination"),
-                      "options": matched.get("lightOptions", options) if use_light else options}
-            _attach_web_tool_fields(target, spec, cli, prof)
-            if not gate_ok:
-                target["belowCapabilityFloor"] = True
-                target["forcedBelowFloor"] = True
-                target["capabilityWarning"] = f"已按 --force 强制越级执行 {model}（{gate_reason}）。"
-            if target.get("sameBrainFallback"):
-                target["disclosure"] = spec["sameBrainDisclosure"]
-            if not cooling(target, state, registry=registry):
-                yield target
-            return
-        if model:
-            if not re.fullmatch(r"[\w./:@+-]+", model):
-                raise PolicyError("Invalid explicit CLI model")
-            matched = next(
-                (c for c in registry["roles"][role]["candidates"] if c["cliId"] == cli and c["model"] == model),
-                {},
-            )
-            q_status, _, _ = interface_status(
-                local_cfg, provider=provider, driver=row["kind"],
-                cli_id=cli, model=model, registry=registry,
-            )
-            use_light = bool(job.get("light") or q_status == "limited")
-            base_opts = matched.get("lightOptions", matched.get("options", {})) if use_light else matched.get("options", {})
-            target = {
-                **matched,
-                "cliId": cli,
-                "model": model,
-                "options": base_opts,
-                "quotaStatus": q_status,
-                "capabilityGrade": prof.get("grade"),
-                "intelligence": prof.get("effectiveIntelligence"),
-                "capabilityScore": prof.get("effectiveIntelligence"),
-                "inclination": prof.get("inclination"),
-            }
-            _attach_web_tool_fields(target, registry["roles"][role], cli, prof)
-            if matched.get("sameBrainFallback"):
-                target["disclosure"] = registry["roles"][role]["sameBrainDisclosure"]
-            if not gate_ok:
-                target["belowCapabilityFloor"] = True
-                target["forcedBelowFloor"] = True
-                target["capabilityWarning"] = f"已按 --force 强制越级执行 {model}（{gate_reason}）。"
-            if not cooling(target, state, registry=registry):
-                yield target
-            return
-    if model and not cli:
-        if not re.fullmatch(r"[\w./:@+-]+", model):
-            raise PolicyError("Invalid explicit CLI model")
-        # Resolve matching CLI for bare --model BEFORE candidates() so --force works even when
-        # stronger models exist on the same machine, and honor local niche bindings + ACP advisor rules (L2).
-        from .planner import infer_brain_family, same_model
-        matched_cands = []
-        seen_cm = set()
-        # 1. Include local niche substitutes explicitly binding this model for the current role.
-        niche_cfg = local_cfg.get("niches", {}).get(role) or {}
-        for sub in niche_cfg.get("substitutes", []):
-            if sub.get("kind") or not sub.get("model") or sub.get("model") == "*":
-                continue
-            prov = sub.get("provider") or sub.get("cliId")
-            cid = sub.get("cliId") or prov
-            if prov and cid and same_model(prov, sub["model"], prov, model, registry):
-                sig = (cid, sub["model"])
-                if sig not in seen_cm:
-                    seen_cm.add(sig)
-                    matched_cands.append({
-                        "provider": prov, "cliId": cid, "model": sub["model"],
-                        "options": sub.get("options", {}),
-                        "allowBelowFloor": sub.get("allowBelowFloor") is True,
-                        "substituted": True, "nicheSource": "local_niche_substitute",
-                    })
-        # 1b. Include host-local registered multi-model agent entries (e.g. opencode/deepseek/deepseek-v4-pro).
-        for agent_cli, entries in (local_cfg.get("agents") or {}).items():
-            for item in entries:
-                am = item.get("model")
-                if am and same_model(agent_cli, am, agent_cli, model, registry):
-                    sig = (agent_cli, am)
-                    if sig not in seen_cm:
-                        seen_cm.add(sig)
-                        matched_cands.append({"provider": agent_cli, "cliId": agent_cli, "model": am, "options": {}})
-        # 2. Include registered candidates from this role, then across all roles.
-        for rspec in (registry["roles"][role], *[v for k, v in registry["roles"].items() if k != role]):
-            for c in rspec.get("candidates", []):
-                if same_model(c["provider"], c["model"], c["provider"], model, registry):
-                    sig = (c["cliId"], c["model"])
-                    if sig not in seen_cm:
-                        seen_cm.add(sig)
-                        matched_cands.append(c)
-        if not matched_cands and discovered:
-            fam = infer_brain_family(model, registry=registry)
-            fam_cli = {"openai": "codex", "gemini": "antigravity", "claude": "claude",
-                       "grok": "grok", "kimi": "kimi", "deepseek": "dsh", "qwen": "qwen"}.get(fam)
-            if fam_cli and fam_cli in discovered and fam_cli in catalog:
-                row = catalog[fam_cli]
-                matched_cands.append({"provider": row.get("driverKind", row["kind"]), "cliId": fam_cli, "model": model})
-        for c in matched_cands:
-            cid = c["cliId"]
-            if discovered is not None and cid not in discovered:
-                continue
-            if cid in registry["policies"]["forbiddenCliIds"]:
-                continue
-            row = catalog.get(cid)
-            if not row:
-                continue
-            _check_acp_advisor_registration(registry, catalog, role, cid, c["model"])
-            prov = c.get("provider") or row.get("driverKind", row["kind"])
-            check_policy(registry, prov, cid, c["model"])
-            check_policy(registry, row["kind"], cid, c["model"])
-            q_status, _, _ = interface_status(
-                local_cfg, provider=prov, driver=row["kind"], cli_id=cid, model=c["model"], registry=registry
-            )
-            if q_status in BLOCKING_STATUSES:
-                continue
-            eff_allow = allow_below or (c.get("allowBelowFloor") is True)
-            prof, gate_ok, gate_reason = _enforce_explicit_capability_gate(
-                registry, role, provider=prov, driver=row["kind"], cli_id=cid,
-                model=c["model"], local_cfg=local_cfg, metrics=metrics, allow_below_floor=eff_allow,
-            )
-            use_light = bool(job.get("light") or q_status == "limited")
-            base_opts = c.get("lightOptions", c.get("options", {})) if use_light else c.get("options", {})
-            target = {
-                **c,
-                "cliId": cid,
-                "model": c["model"],
-                "options": base_opts,
-                "quotaStatus": q_status,
-                "capabilityGrade": prof.get("grade"),
-                "intelligence": prof.get("effectiveIntelligence"),
-                "capabilityScore": prof.get("effectiveIntelligence"),
-                "inclination": prof.get("inclination"),
-            }
-            _attach_web_tool_fields(target, registry["roles"][role], cid, prof)
-            if c.get("sameBrainFallback"):
-                target["disclosure"] = registry["roles"][role].get("sameBrainDisclosure", "异源独立性下降")
-            if not gate_ok:
-                target["belowCapabilityFloor"] = True
-                target["forcedBelowFloor"] = True
-                target["capabilityWarning"] = f"已按 --force 强制越级执行 {c['model']}（{gate_reason}）。"
-            if not cooling(target, state, registry=registry):
-                yield target
-        return
-
-    scoped_discovered = ({cli: discovered[cli]} if (cli and discovered and cli in discovered) else discovered)
-    for c in candidates(registry, role, state, job.get("light", False), local_config=local_cfg, discovered=scoped_discovered):
-        if c.get("transport") in {"coordinator-native", "local"}:
-            if not cli and not model:
-                yield c
-            continue
-        if (not cli or c["cliId"] == cli) and (not model or model == c["model"]):
-            _check_acp_advisor_registration(registry, catalog, role, c["cliId"], c["model"])
-            if registry["roles"][role].get("requiresWebTool") and c.get("webTool") == "disabled":
-                raise PolicyError(
-                    f"{c['model']} 当前通道已禁用联网检索工具（webTool=disabled），物理工具缺失不可通过 --force 绕过"
-                )
-            if c.get("belowCapabilityFloor") and not allow_below and not c.get("forcedBelowFloor"):
-                raise PolicyError(
-                    f"{c.get('capabilityWarning') or (c['cliId'] + '/' + c['model'] + ' 未达到 ' + role + ' 复杂度门禁')} "
-                    "（未达复杂度门禁，禁止一般模型自动介入复杂任务；若确需越级执行请显式加 --force 或先用 aox config rate 校准能力）"
-                )
-            if c.get("belowCapabilityFloor") and allow_below and not c.get("forcedBelowFloor"):
-                c = dict(c, forcedBelowFloor=True)
-            yield c
-
-
-def prepare(job, registry, cards):
-    card = cards[job["mode"]]
-    if job.get("role"):
-        role = job["role"]
-    elif job["mode"] == "investigate":
-        role = _infer_investigate_role(job.get("prompt", ""), card["default_role"])
+def _parse_single_target(raw, job, *, label="target"):
+    if isinstance(raw, dict):
+        t = dict(raw)
+        raw_cli = t.get("cli") if "cli" in t else (t.get("cliId") if "cliId" in t else t.get("channel"))
+        if not isinstance(raw_cli, str) or not raw_cli.strip():
+            raise PolicyError(f"Invalid {label} missing cli: {raw!r}")
+        cli = raw_cli.strip()
+        if "model" in t and t["model"] is not None:
+            if not isinstance(t["model"], str) or not t["model"].strip() or t["model"].strip() == "*":
+                raise PolicyError(f"Invalid explicit {label} model: {t['model']!r}")
+            model = t["model"].strip()
+        else:
+            model = "default"
+    elif isinstance(raw, str) and "/" in raw:
+        ch, mod = raw.split("/", 1)
+        cli = ch.strip()
+        model = mod.strip()
+        if not cli or not model or model == "*":
+            raise PolicyError(f"Invalid {label} selector: {raw!r}")
+        t = {"cli": cli, "model": model}
     else:
-        role = card["default_role"]
-    access = registry["roles"][role]["access"]
-    if card["access"] == "write" and access != "write":
-        raise PolicyError("Read-only role cannot run writable mode")
-    folder = Path(job.get("folder", ".")).resolve(strict=True)
-    if not folder.is_dir() or not isinstance(job.get("prompt"), str) or not job["prompt"].strip():
-        raise ValueError("A job needs a folder and nonempty prompt")
-    if not isinstance(job.get("timeout", 300), (float, int)) or not 0 < job.get("timeout", 300) <= 86400:
-        raise ValueError("Invalid job timeout")
-    if "allowBelowFloor" in job and type(job["allowBelowFloor"]) is not bool:
-        raise ValueError("allowBelowFloor must be a boolean")
-    profile = load_profile(folder, registry)
-    paths = job.get("writePaths", [])
-    if not isinstance(paths, list):
-        raise ValueError("writePaths must be a list")
-    names = [(folder / relative_name(p)).relative_to(profile.root).as_posix() for p in paths]
-    if card["access"] == "write":
-        guardrails.validate_write_paths([names], profile)
-    elif paths:
-        raise PolicyError("Read-only job declared writable paths")
-    workspace = guardrails.detect_workspace_kind(folder)
-    if job.get("isolation") == "worktree" and (workspace["kind"] != "git" or workspace["dirty"]):
-        raise PolicyError("Worktree job requires a clean prepared Git worktree")
-    return {**job, "folder": folder, "card": card, "role": role, "profile": profile,
-            "owned": [folder / p for p in paths], "workspace": workspace}
+        raise PolicyError(f"Invalid {label}: expected object or 'cli/model' string")
+    return {
+        "cli": cli,
+        "model": model,
+        "effort": t.get("effort") or job.get("effort"),
+        "search": bool(t.get("search", job.get("search", False))),
+    }
 
 
-def _violations(before, after, allowed, profile):
+def _normalize_targets(job):
+    """Require an explicit primary target BEFORE parsing optional fallbacks (fallbacks-only is rejected)."""
+    raw_primary = job.get("target")
+    if raw_primary is not None:
+        primary = _parse_single_target(raw_primary, job, label="target")
+    elif job.get("cli") is not None:
+        raw_t = {"cli": job.get("cli")}
+        if "model" in job and job.get("model") is not None:
+            raw_t["model"] = job["model"]
+        primary = _parse_single_target(raw_t, job, label="target")
+    else:
+        raise PolicyError("Unified task contract requires an explicit primary 'target' (cli + model)")
+
+    targets = [primary]
+    raw_fbs = job.get("fallbacks")
+    if raw_fbs is not None:
+        if not isinstance(raw_fbs, list):
+            raise PolicyError("Contract 'fallbacks' must be a list of targets")
+        for fb in raw_fbs:
+            targets.append(_parse_single_target(fb, job, label="fallback"))
+    return targets
+
+
+def _validate_contract_fields(job, readonly, *, card=None):
+    if not isinstance(job.get("prompt"), str) or not job["prompt"].strip():
+        raise PolicyError("Contract requires a non-empty string 'prompt'")
+    if "round" in job:
+        rv = job["round"]
+        if type(rv) is not int or rv < 1:
+            raise PolicyError("Contract 'round' must be a positive integer")
+        if card is not None and rv > card["max_rounds"]:
+            raise PolicyError(f"Contract 'round'={rv} exceeds mode {card['id']!r} max_rounds={card['max_rounds']}")
+    if "timeout" in job:
+        tv = job["timeout"]
+        if not isinstance(tv, (int, float)) or isinstance(tv, bool) or not math.isfinite(tv) or tv <= 0:
+            raise PolicyError("Contract 'timeout' must be a positive finite number")
+    if "maxSeconds" in job:
+        ms = job["maxSeconds"]
+        if not isinstance(ms, (int, float)) or isinstance(ms, bool) or not math.isfinite(ms) or ms <= 0:
+            raise PolicyError("Contract 'maxSeconds' must be a positive finite number")
+
+    raw_wp = job.get("writePaths")
+    if raw_wp is None:
+        write_paths = []
+    elif isinstance(raw_wp, list) and all(isinstance(p, str) for p in raw_wp):
+        write_paths = list(raw_wp)
+    else:
+        raise PolicyError("Contract 'writePaths' must be a list of relative path strings")
+
+    raw_nature = job.get("taskNature")
+    if raw_nature is None:
+        task_nature = []
+    elif isinstance(raw_nature, list) and all(isinstance(n, str) for n in raw_nature):
+        task_nature = [n.strip() for n in raw_nature if n.strip()]
+    else:
+        raise PolicyError("Contract 'taskNature' must be a list of strings (not a bare string)")
+
+    raw_allow_loc = job.get("allowLocalCritical", False)
+    if not isinstance(raw_allow_loc, bool):
+        raise PolicyError("Contract 'allowLocalCritical' must be a boolean")
+
+    if not readonly and not write_paths:
+        raise PolicyError("Writable mode requires a non-empty 'writePaths' list")
+    return write_paths, task_nature, raw_allow_loc
+
+
+def _build_command(row, executable, target, folder, prompt, readonly, job):
+    kind = row["kind"]
+    model = target["model"]
+    effort = target.get("effort")
+    if kind == "codex":
+        argv = [executable, "exec", "--skip-git-repo-check", "--sandbox", "read-only" if readonly else "workspace-write"]
+        if model and model != "default":
+            argv += ["-m", model]
+        if effort:
+            argv += ["-c", f'model_reasoning_effort="{effort}"']
+        if target.get("search"):
+            argv.append("--search")
+        argv.append(prompt)
+        return argv
+    if kind == "agy":
+        argv = [executable, "-p", prompt]
+        if model and model != "default":
+            argv += ["--model", model]
+        if effort:
+            argv += ["--effort", str(effort)]
+        if readonly:
+            argv += ["--mode", "plan"]
+        return argv
+    if kind == "claude":
+        argv = [executable, "-p", prompt]
+        if model and model != "default":
+            argv += ["--model", model]
+        if readonly:
+            argv += ["--tools", ""]
+        return argv
+    if kind == "grok":
+        argv = [executable, "-p", prompt]
+        if model and model != "default":
+            argv += ["-m", model]
+        return argv
+    if kind == "cursor":
+        argv = [executable, "-p", prompt]
+        if model and model != "default":
+            argv += ["--model", model]
+        return argv
+    if kind == "kimi":
+        argv = [executable, "--print", "-p", prompt]
+        if model and model != "default":
+            argv += ["-m", model]
+        return argv
+    raise PolicyError(f"Unsupported CLI kind {kind!r} for {row['id']}")
+
+
+def _execute_target(row, executable, target, folder, prompt, readonly, job, profile, *, timeout, abs_write_paths, deadline=None):
+    if row["kind"] == "acp" or (row["kind"] == "kimi" and readonly and row.get("acpArgs")):
+        args = row.get("acpArgs") if row["kind"] == "kimi" else row.get("args", [])
+        return transport_acp.run_acp(
+            [executable, *args],
+            folder,
+            prompt,
+            model=target["model"],
+            effort=target.get("effort"),
+            readonly=readonly,
+            session_id=job.get("sessionId"),
+            timeout=timeout,
+            write_paths=abs_write_paths,
+            profile=profile,
+            deadline=deadline,
+        )
+    _remaining_or_raise(deadline, "before process launch")
+    argv = _build_command(row, executable, target, folder, prompt, readonly, job)
+    proc = transport_acp.start_process(argv, folder)
+    try:
+        comm_timeout = timeout
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                transport_acp.kill_tree(proc)
+                raise _BudgetTimeoutError("Exceeded hard budget.maxSeconds after process launch")
+            comm_timeout = min(timeout, rem)
+        out_b, err_b = proc.communicate(timeout=comm_timeout)
+    except _BudgetTimeoutError:
+        transport_acp.kill_tree(proc)
+        raise
+    except subprocess.TimeoutExpired as exc:
+        transport_acp.kill_tree(proc)
+        raise exc
+    except Exception:
+        transport_acp.kill_tree(proc)
+        raise
+    return {
+        "exitCode": proc.returncode,
+        "output": _decode_stream(out_b).strip(),
+        "stderr": _decode_stream(err_b).strip(),
+    }
+
+
+def _to_snapshot_coords(rel_paths, profile_root, snap_root):
+    if profile_root == snap_root:
+        return list(rel_paths)
+    prefix = profile_root.relative_to(snap_root).as_posix()
+    return [f"{prefix}/{p}" if prefix and prefix != "." else p for p in rel_paths]
+
+
+def _violations(before, after, snap_allowed, profile, snap_root):
     bad = []
-    for name in guardrails.changed_paths(before, after):
-        path = (Path(before["root"]) / name).resolve()
-        if not any(path == p or path.is_relative_to(p) for p in allowed):
-            bad.append(name)
-        elif path.is_relative_to(profile.root):
-            rel = path.relative_to(profile.root).as_posix()
-            if is_shared_ledger(rel, profile) or is_readonly_path(rel, profile) or is_protected_read_file(rel, profile):
-                bad.append(name)
+    prof_root = getattr(profile, "root", snap_root)
+    for path in guardrails.changed_paths(before, after):
+        if path == "<workspace baseline>" or project_profile.is_aox_meta_path(path):
+            bad.append(path)
+            continue
+        if not snap_allowed or not any(path == a or path.startswith(a.rstrip("/") + "/") for a in snap_allowed):
+            bad.append(path)
+            continue
+        full_p = (snap_root / path).resolve(strict=False)
+        if not full_p.is_relative_to(prof_root):
+            bad.append(path)
+            continue
+        prof_rel = full_p.relative_to(prof_root).as_posix()
+        if (
+            project_profile.is_readonly_path(prof_rel, profile)
+            or project_profile.is_shared_ledger(prof_rel, profile)
+            or project_profile.is_protected_read_file(prof_rel, profile)
+        ):
+            bad.append(path)
     return bad
 
 
-def dispatch(job, registry, discovered, allowed, *, slot_allocator=None):
-    card, role, folder = job["card"], job["role"], job["folder"]
-    readonly = card["access"] == "read"
-    catalog = {row["id"]: row for row in registry["cliCatalog"]}
-    local_cfg = read_local_config()
-    attempts = []
-    diff = guardrails.collect_diff(folder, job.get("diffBase"), job["profile"]) if card["diff"] else None
+class _BudgetTimeoutError(TimeoutError):
+    pass
+
+
+def _remaining_or_raise(deadline, stage):
+    if deadline is None:
+        return None
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise _BudgetTimeoutError(f"Exceeded hard budget.maxSeconds ({stage})")
+    return rem
+
+
+@contextmanager
+def _timed_lock(lock, deadline):
+    if lock is None:
+        yield
+        return
+    if deadline is None:
+        lock.acquire()
+    else:
+        rem = _remaining_or_raise(deadline, "waiting for workspace write lock")
+        if not lock.acquire(timeout=rem):
+            raise _BudgetTimeoutError("Exceeded hard budget.maxSeconds waiting for workspace write lock")
     try:
-        prompt = compose_prompt(card, job["prompt"], job["profile"], diff,
-                                job.get("round", 1), job.get("writePaths", []))
-        result = {"exitCode": 2, "output": "No available registered target", "status": "DEGRADED_START"}
-        route_role = role
-        requested = job.get("target") or {}
-        local = registry["roles"][role].get("transport") == "local" or requested.get("transport") == "local"
-        local_niche_cfg = local_cfg.get("niches", {}).get(role) if local else None
-        local_override_targets = []
-        if local:
-            if not readonly:
-                raise PolicyError("Local inference requires a read-only mode")
-            role_complexity = registry["roles"][role].get("complexity", "low")
-            gate = (registry.get("capabilityGates") or {}).get(role_complexity, {})
-            if requested.get("transport") == "local" and role_complexity != "low" and not gate.get("allowLocal", False):
-                if not job.get("allowBelowFloor"):
-                    raise PolicyError(
-                        f"本地零 Token 传输不满足 {role}（{role_complexity} 复杂度）能力门禁；"
-                        "能力一般的本地模型不得介入中高复杂度工作（若确需越级请显式传 allowBelowFloor=true）"
-                    )
-            # Shared 4-step order for local-worker: override -> live local -> fallback -> fallbackRole
-            if local_niche_cfg and local_niche_cfg.get("mode") == "override":
-                from .registry import _expand_niche_substitutes_for_cli
-                local_override_targets = _expand_niche_substitutes_for_cli(
-                    registry, role, local_niche_cfg, read_state(), local_cfg, job.get("light", False),
-                    discovered=discovered,
-                )
-        cloud_targets = []
-        if local and local_override_targets:
-            cloud_targets.extend(local_override_targets)
-        if local and not cloud_targets:
-            models = transport_local.discover_local_models(registry)
-            if requested.get("endpoint"):
-                models = [m for m in models if m["endpoint"] == requested["endpoint"]]
-            entry = transport_local.select_model(models, registry, requested.get("model") or job.get("model"),
-                                                 local_config=local_cfg)
-            if entry:
-                entry = dict(entry, draftNotice=registry["roles"][role].get("draftNotice"))
-                local_ctx = slot_allocator("local", entry["model"], None) if slot_allocator is not None else nullcontext()
-                with local_ctx:
-                    result = transport_local.run_local(entry, prompt, timeout=job.get("timeout", 120),
-                                                       local_config=local_cfg)
-                result["transport"] = "local"
-                attempts.append({"cliId": "local", "model": entry["model"], "exitCode": result["exitCode"]})
-            else:
-                result.update(localUnavailable=True)
-                if local_niche_cfg and local_niche_cfg.get("mode") == "fallback":
-                    from .registry import _expand_niche_substitutes_for_cli
-                    cloud_targets.extend(_expand_niche_substitutes_for_cli(
-                        registry, role, local_niche_cfg, read_state(), local_cfg, job.get("light", False),
-                        discovered=discovered,
-                    ))
-                route_role = registry["roles"][role].get("fallbackRole", role)
-                result["fallbackRole"] = route_role
-                cloud_targets.extend(local_targets(
-                    dict(job, model=None), registry, route_role, read_state(), catalog,
-                    local_config=local_cfg, discovered=discovered,
-                ))
-        elif not local:
-            cloud_targets = list(local_targets(
-                job, registry, route_role, read_state(), catalog,
-                local_config=local_cfg, discovered=discovered,
-            ))
-        elif local and local_override_targets:
-            # Append live local & fallbackRole behind override targets in case override fails or is unavailable
-            models = transport_local.discover_local_models(registry)
-            entry = transport_local.select_model(models, registry, requested.get("model") or job.get("model"),
-                                                 local_config=local_cfg)
-            if entry:
-                cloud_targets.append({"transport": "local", "model": entry["model"], "nicheSource": "local_worker"})
-            route_role = registry["roles"][role].get("fallbackRole", role)
-            cloud_targets.extend(local_targets(
-                dict(job, model=None), registry, route_role, read_state(), catalog,
-                local_config=local_cfg, discovered=discovered,
-            ))
-        from .registry import _dedupe_targets
-        cloud_targets = _dedupe_targets(cloud_targets)
-        timed_out_clis = set()
-        for target in cloud_targets:
-            if target.get("transport") == "coordinator-native":
-                if not readonly:
-                    result = {
-                        "exitCode": 4,
-                        "status": "COORDINATOR_ACTION_REQUIRED",
-                        "transport": "coordinator-native",
-                        "handledByCoordinator": True,
-                        "completed": False,
-                        "substituted": True,
-                        "nicheSource": "coordinator_native",
-                        "output": target.get("substituteNote") or "该生态位已配置为 coordinator-native，写任务无法由引擎静默跳过，需主控亲自执行对应文件变更。",
-                        "substituteNote": target.get("substituteNote"),
-                    }
-                else:
-                    result = {
-                        "exitCode": 0,
-                        "status": "COORDINATOR_HANDOFF",
-                        "transport": "coordinator-native",
-                        "handledByCoordinator": True,
-                        "substituted": True,
-                        "nicheSource": "coordinator_native",
-                        "output": target.get("substituteNote") or "按本机生态位配置由主控原生能力直接承接。",
-                        "substituteNote": target.get("substituteNote"),
-                    }
-                if target.get("coordinatorCapabilityUnverified"):
-                    result["coordinatorCapabilityUnverified"] = True
-                attempts.append({"cliId": "coordinator-native", "model": "native", "exitCode": result["exitCode"]})
-                break
-            if target.get("transport") == "local":
-                if not readonly:
-                    continue
-                models = transport_local.discover_local_models(registry)
-                entry = transport_local.select_model(models, registry, target.get("model"), local_config=local_cfg)
-                if not entry:
-                    continue
-                entry = dict(entry, draftNotice=registry["roles"]["local-worker"].get("draftNotice"))
-                local_ctx = slot_allocator("local", entry["model"], None) if slot_allocator is not None else nullcontext()
-                with local_ctx:
-                    result = transport_local.run_local(entry, prompt, timeout=job.get("timeout", 120),
-                                                       local_config=local_cfg)
-                result.update(
-                    transport="local",
-                    substituted=bool(target.get("substituted", False)),
-                    nicheSource=target.get("nicheSource", "local_niche_substitute"),
-                    substituteNote=target.get("substituteNote"),
-                )
-                for key in ("belowCapabilityFloor", "forcedBelowFloor", "capabilityWarning"):
-                    if target.get(key):
-                        result[key] = target[key]
-                attempts.append({"cliId": "local", "model": entry["model"], "exitCode": result["exitCode"]})
-                break
-            cli, model = target["cliId"], target["model"]
-            if cli not in discovered or cli in timed_out_clis or cooling(target, read_state(), registry=registry):
-                continue
-            row = catalog[cli]
-            check_policy(registry, row["kind"], cli, model)
-            _check_acp_advisor_registration(registry, catalog, role, cli, model)
-            executable = discovered[cli]
-            stem = Path(executable).stem.casefold()
-            for actual in catalog.values():
-                if stem in {name.casefold() for name in (*actual["find"], actual["id"], actual.get("driverKind", ""))}:
-                    check_policy(registry, actual["kind"], actual["id"], model)
-            slot_ctx = (
-                slot_allocator(cli, model, target.get("quotaStatus"))
-                if slot_allocator is not None
-                else nullcontext()
-            )
-            with slot_ctx:
-                before = guardrails.snapshot(job["profile"].root)
-                start = time.monotonic()
-                reason = None
-                err_line = ""
-                err_structured = False
-                try:
-                    result = execute(row, executable, target, folder, prompt, readonly, job)
-                except Exception as exc:
-                    # Even malformed provider output must pass the post-run audit.
-                    if isinstance(exc, subprocess.TimeoutExpired):
-                        tout_out = _decode_stream(exc.stdout).strip()
-                        tout_err = _decode_stream(exc.stderr).strip()
-                        detected, err_line, err_structured = error_detail(1, tout_out, tout_err, is_timeout=True)
-                        reason = detected if detected == "quota" else "timeout"
-                        result = {"exitCode": 1, "output": tout_out or str(exc), "stderr": tout_err}
-                    elif isinstance(exc, TimeoutError):
-                        detected, err_line, err_structured = error_detail(1, "", str(exc), is_timeout=True)
-                        reason = detected if detected == "quota" else "timeout"
-                        result = {"exitCode": 1, "output": str(exc)}
-                    else:
-                        result = {"exitCode": 1, "output": str(exc)}
-                latency = round((time.monotonic() - start) * 1000)
-                after = guardrails.snapshot(job["profile"].root)
-                bad = _violations(before, after, allowed, job["profile"])
-            result.update(cliId=cli, model=model, latencyMs=latency)
-            if local and not local_override_targets:
-                result.update(localUnavailable=True, fallbackRole=route_role)
-            for key in (
-                "adaptiveDemoted", "substituted", "nicheSource", "substituteNote", "quotaStatus",
-                "capabilityGrade", "capabilityScore", "belowCapabilityFloor", "forcedBelowFloor", "capabilityWarning",
-                "webTool", "webToolLimited", "webToolDisclosure",
-            ):
-                if target.get(key):
-                    result[key] = target[key]
-            if "hasXTools" in target:
-                result["hasXTools"] = target["hasXTools"]
-            if target.get("sameBrainFallback"):
-                result.update(sameBrainFallback=True, disclosure=target["disclosure"])
-            attempts.append({"cliId": cli, "model": model, "exitCode": result["exitCode"]})
-            if not reason:
-                reason, err_line, err_structured = error_detail(
-                    result["exitCode"], result["output"], result.get("stderr", "")
-                )
-            if bad:
-                result.update(exitCode=3, violations=bad)
-                reason = "violation"
-            record_outcome(cli + "/" + model, not reason and result["exitCode"] == 0, latency, reason)
-            if reason == "quota":
-                hits = read_machine_profile().get("metrics", {}).get(cli + "/" + model, {}).get("quotaHits", 0)
-                if hits >= 2:
-                    result["quotaHint"] = (
-                        f"该接口已累计 {hits} 次触发额度上限；若本机无此接口额度，可执行 "
-                        f"aox config quota set {cli}/{model} no_quota --auto-substitute 永久避让并设定替代生态位。"
-                    )
-            if reason not in ("transient", "quota", "timeout"):
-                if reason:
-                    result["reason"] = reason
-                break
-            if reason == "timeout":
-                timed_out_clis.add(cli)
-                attempts[-1]["reason"] = reason
-                result.update(exitCode=result["exitCode"] or 1, reason=reason)
-                if not readonly and guardrails.changed_paths(before, after):
-                    result["recoveryRequired"] = True
-                    break
-                if job.get("cli"):
-                    break
-                set_cooldown(target, "transient", registry["policies"]["retryCooldownSeconds"]["transient"],
-                             registry=registry, scope="model")
-                if len(attempts) > registry["roles"][route_role].get("maxRetries", len(catalog)):
-                    break
-                continue
-            cd_secs = (
-                parse_retry_after_seconds(err_line)
-                if (reason == "quota" and err_structured and err_line)
-                else None
-            ) or registry["policies"]["retryCooldownSeconds"]["quota" if reason == "quota" else "transient"]
-            # Only structured provider quota signals may trip channel/brainFamily circuit breakers;
-            # heuristic / unstructured matches stay safely scoped to the single model.
-            cd_scope = None if (reason == "quota" and err_structured) else "model"
-            cd_info = set_cooldown(target, reason, cd_secs, registry=registry, scope=cd_scope)
-            attempts[-1]["reason"] = reason
-            attempts[-1]["cooldownScope"] = cd_info["scope"]
-            result.update(exitCode=result["exitCode"] or 1, reason=reason,
-                          cooldownKeys=cd_info["keys"], cooldownScope=cd_info["scope"])
-            if not readonly and guardrails.changed_paths(before, after):
-                result["recoveryRequired"] = True
-                break
-            if len(attempts) > registry["roles"][route_role].get("maxRetries", len(catalog)):
-                break
-        key = uuid.uuid4().hex
-        record_round(key, {"role": role, "mode": card["id"], "round": job.get("round", 1),
-                           "attempts": attempts, "exitCode": result["exitCode"],
-                           "sessionId": result.get("sessionId")})
-        return dict(result, role=role, attempts=attempts, roundId=key)
+        yield
     finally:
-        if diff and diff.get("path"):
-            Path(diff["path"]).unlink(missing_ok=True)
+        lock.release()
 
 
-def _discovered(registry):
-    cached = {k: p for k, p in read_state()["discoveredClis"].items() if Path(p).is_file()}
-    return {**cached, **discover_clis(registry)}
-
-
-def run_job(job):
-    registry = load_registry()
-    ready = prepare(job, registry, load_modes(registry))
-    return dispatch(ready, registry, _discovered(registry), ready["owned"])
-
-
-def run_plan(plan):
-    if isinstance(plan, list):
-        plan = {"jobs": plan}
-    if not isinstance(plan.get("jobs"), list) or not plan["jobs"]:
-        raise ValueError("Plan requires nonempty jobs")
-    registry = load_registry()
-    cards, limits = load_modes(registry), registry["policies"]["maxParallel"]
-    prepared, writers, results = [], [], [None] * len(plan["jobs"])
-    for i, job in enumerate(plan["jobs"]):
-        try:
-            ready = prepare(job, registry, cards)
-        except (KeyError, ValueError, OSError, TypeError) as exc:
-            results[i] = {"exitCode": 2, "output": str(exc)}
-            continue
-        prepared.append((i, ready))
-        if ready["card"]["access"] == "write":
-            writers.append(ready)
-    if len(writers) > 1:
-        if not plan.get("contract") or not plan.get("acceptance"):
-            raise PolicyError("Parallel writers need contract and acceptance")
-        owned = []
-        for job in writers:
-            if job["workspace"]["dirty"]:
-                raise PolicyError("Parallel writers require a clean Git baseline")
-            for path in job["owned"]:
-                key = Path(str(path).casefold())
-                if any(key.is_relative_to(other) or other.is_relative_to(key) for other in owned):
-                    raise PolicyError(f"Overlapping writePaths: {path}")
-                if job["workspace"]["kind"] != "git" or job["workspace"]["oneDrive"]:
-                    if path.is_dir() or (not path.exists() and not path.suffix):
-                        raise PolicyError("Non-Git/OneDrive parallel writes require independent file paths")
-                    if job["profile"].get("allow_non_git_parallel_docs") is False:
-                        raise PolicyError("Project disables parallel document writes")
-                owned.append(key)
-            job["prompt"] += "\n" + json.dumps({k: plan[k] for k in ("contract", "acceptance")}, ensure_ascii=False)
-    discovered = _discovered(registry)
-    local_cfg = read_local_config()
-    allow_same_vendor = bool(registry["policies"].get("allowSameVendorParallel", True))
-    per_prov = registry["policies"].get("perProviderMaxParallel") or {"default": 6, "limited": 2}
-    per_prov_default = 1 if not allow_same_vendor else max(1, int(per_prov.get("default", 6)))
-    per_prov_limited = 1 if not allow_same_vendor else max(1, min(per_prov_default, int(per_prov.get("limited", 2))))
-    advisor_slots = threading.Semaphore(limits["advisor"])
-    provider_slots = {}
-    provider_slots_guard = threading.Lock()
+def _slot_allocator(registry):
+    per_pol = (registry.get("policies") or {}).get("perProviderMaxParallel") or {}
+    default_cap = max(1, int(per_pol.get("default", 6)))
+    limited_cap = max(1, int(per_pol.get("limited", 2)))
+    guard = threading.Lock()
+    sems = {}
 
     @contextmanager
-    def _allocate_attempt_slots(cli_id, model_id, quota_status=None):
-        from .local_config import canonical_channel
-        ch = canonical_channel(cli_id, registry)
-        q_status = quota_status
-        if q_status != "limited":
-            q_status, _, _ = interface_status(
-                local_cfg, provider=cli_id, cli_id=cli_id, model=model_id or "*", registry=registry
-            )
-        with provider_slots_guard:
-            base_key = (ch, "all")
-            if base_key not in provider_slots:
-                provider_slots[base_key] = threading.Semaphore(per_prov_default)
-            base_sem = provider_slots[base_key]
+    def acquire(channel, quota_status=None, *, deadline=None):
+        with guard:
+            ch_sem = sems.get(("ch", channel))
+            if ch_sem is None:
+                ch_sem = threading.BoundedSemaphore(default_cap)
+                sems[("ch", channel)] = ch_sem
             lim_sem = None
-            if q_status == "limited":
-                lim_key = (ch, "limited")
-                if lim_key not in provider_slots:
-                    provider_slots[lim_key] = threading.Semaphore(per_prov_limited)
-                lim_sem = provider_slots[lim_key]
-        with base_sem:
-            if lim_sem is not None:
-                with lim_sem:
-                    yield
-            else:
+            if quota_status == "limited":
+                lim_sem = sems.get(("lim", channel))
+                if lim_sem is None:
+                    lim_sem = threading.BoundedSemaphore(limited_cap)
+                    sems[("lim", channel)] = lim_sem
+
+        def _acq(sem, label):
+            if deadline is None:
+                sem.acquire()
+                return
+            rem = _remaining_or_raise(deadline, label)
+            if not sem.acquire(timeout=rem):
+                raise _BudgetTimeoutError(f"Exceeded hard budget.maxSeconds ({label})")
+
+        if lim_sem is not None:
+            _acq(lim_sem, "waiting for limited concurrency slot")
+        try:
+            _acq(ch_sem, "waiting for channel concurrency slot")
+            try:
                 yield
+            finally:
+                ch_sem.release()
+        finally:
+            if lim_sem is not None:
+                lim_sem.release()
 
-    def work(job, allowed):
-        if job["role"] == "advisor":
-            with advisor_slots:
-                return dispatch(job, registry, discovered, allowed, slot_allocator=_allocate_attempt_slots)
-        return dispatch(job, registry, discovered, allowed, slot_allocator=_allocate_attempt_slots)
+    return acquire
 
-    # Separate read and write phases so a sibling writer cannot invalidate
-    # a read-only snapshot. In a shared workspace only group attribution is possible.
-    for access, limit in (("read", limits["readonly"]), ("write", limits["write"])):
-        with concurrent.futures.ThreadPoolExecutor(max_workers=limit) as pool:
-            futures = {}
-            for i, job in prepared:
-                if job["card"]["access"] != access:
+
+def _check_executable_stem_policy(executable, model, reg):
+    if not executable:
+        return
+    stem = Path(executable).stem.casefold()
+    for actual in reg.get("cliCatalog") or []:
+        if stem in {n.casefold() for n in (*(actual.get("find") or ()), actual["id"])}:
+            check_policy(reg, actual["kind"], actual["id"], model)
+
+
+def _check_task_nature_guard(mode_id, task_nature, channel, brain_family, driver, reg, *, allow_local_critical=False):
+    if channel == "local" and mode_id in {"advise", "review"} and not allow_local_critical:
+        return f"local transport is isolated from {mode_id!r} (complex architecture / final verdict)"
+    natures = {str(n).strip().casefold() for n in (task_nature or []) if str(n).strip()}
+    if not natures:
+        return None
+    traits = effective_traits(channel, brain_family, reg, driver=driver)
+    avoid = {str(a).strip().casefold() for a in traits.get("avoidFor") or []}
+    conflict = sorted(natures & avoid)
+    if conflict:
+        return f"target avoids explicit taskNature {conflict} ({traits.get('bestFor') or channel})"
+    return None
+
+
+def _validate_primary_target(primary, reg, discovered, *, executor=None):
+    p_canon = canonical_channel(primary["cli"], reg) or primary["cli"].casefold()
+    if p_canon == "local":
+        return
+    p_row = find_cli_row(primary["cli"], reg)
+    if not p_row:
+        raise PolicyError(f"Unknown primary CLI target: {primary['cli']!r}")
+    check_policy(reg, p_row["kind"], p_row["id"], primary["model"])
+    p_exe = discovered.get(p_row["id"])
+    if not p_exe and executor is None:
+        raise PolicyError(f"Primary CLI {p_row['id']!r} is not installed locally")
+    _check_executable_stem_policy(p_exe, primary["model"], reg)
+
+
+def submit(
+    job,
+    *,
+    registry=None,
+    local_cfg=None,
+    slot_alloc=None,
+    root_lock=None,
+    executor=None,
+    deadline=None,
+):
+    """Execute an explicit task contract with strict type checks, hard deadlines, and audit-before-report ordering."""
+    entry_now = time.monotonic()
+    if os.environ.get("AOX_ACTIVE") == "1":
+        raise PolicyError("Recursive AOX dispatch is forbidden (AOX_ACTIVE=1)")
+    if not isinstance(job, dict):
+        raise PolicyError("Contract job must be a JSON object")
+    if "maxSeconds" in job:
+        ms = job["maxSeconds"]
+        if not isinstance(ms, (int, float)) or isinstance(ms, bool) or not math.isfinite(ms) or ms <= 0:
+            raise PolicyError("Contract 'maxSeconds' must be a positive finite number")
+        job_deadline = entry_now + float(ms)
+        deadline = min(deadline, job_deadline) if deadline is not None else job_deadline
+
+    reg = load_registry() if registry is None else registry
+    lcfg = read_local_config() if local_cfg is None else local_cfg
+    mode_id = str(job.get("mode") or "investigate").strip()
+    all_modes = modes.load_modes(reg)
+    if mode_id not in all_modes:
+        raise ValueError(f"Unknown mode {mode_id!r}; expected one of {sorted(all_modes)}")
+    card = all_modes[mode_id]
+    readonly = card["access"] == "read"
+    write_paths, task_nature, allow_local_critical = _validate_contract_fields(job, readonly, card=card)
+    folder = Path(job.get("folder") or ".").resolve()
+    profile = project_profile.load_profile(folder, registry=reg)
+    if not readonly:
+        project_profile.validate_write_paths([{"writePaths": write_paths}], profile)
+    allowed = [project_profile.relative_name(p) for p in write_paths] if not readonly else []
+    snap_root = guardrails.snapshot_root(profile.root)
+    snap_allowed = _to_snapshot_coords(allowed, profile.root, snap_root) if not readonly else []
+    abs_write_paths = [str((profile.root / p).resolve()) for p in allowed]
+
+    targets = _normalize_targets(job)
+    discovered = discover_clis(reg)
+    task_tag = str(job.get("taskTag") or mode_id)
+    job_id = str(job.get("id") or f"job-{int(time.time() * 1000)}")
+    attempts = []
+
+    # Upfront primary target validation: unknown CLI, policy/stem conflict, or uninstalled CLI NEVER masked by fallbacks!
+    _validate_primary_target(targets[0], reg, discovered, executor=executor)
+
+    try:
+        _remaining_or_raise(deadline, "before prompt/diff preparation")
+    except _BudgetTimeoutError as exc:
+        return {"jobId": job_id, "exitCode": 1, "status": "BUDGET_TIMEOUT", "attempts": attempts, "reason": str(exc)}
+
+    diff_obj = guardrails.collect_diff(folder, job.get("diffBase"), profile) if card["diff"] else None
+    full_prompt = modes.compose_prompt(
+        card,
+        str(job["prompt"]),
+        profile=profile if profile else None,
+        diff=diff_obj,
+        round_number=int(job.get("round", 1)),
+        write_paths=allowed,
+    )
+
+    for tgt in targets:
+        try:
+            _remaining_or_raise(deadline, "before target dispatch")
+        except _BudgetTimeoutError as exc:
+            return {"jobId": job_id, "exitCode": 1, "status": "BUDGET_TIMEOUT", "attempts": attempts, "reason": str(exc)}
+
+        raw_cli = tgt["cli"]
+        canon_cli = canonical_channel(raw_cli, reg) or raw_cli.casefold()
+        model = tgt["model"]
+        is_local = canon_cli == "local"
+
+        if is_local:
+            if not readonly:
+                attempts.append({"target": f"local/{model}", "rejected": "local transport is read-only"})
+                continue
+            row = {"id": "local", "kind": "local"}
+            cli_id = "local"
+            entries = transport_local.discover_local_models(reg, deadline=deadline)
+            try:
+                _remaining_or_raise(deadline, "after local model discovery")
+            except _BudgetTimeoutError as exc:
+                return {"jobId": job_id, "exitCode": 1, "status": "BUDGET_TIMEOUT", "attempts": attempts, "reason": str(exc)}
+            local_entry = transport_local.select_model(
+                entries, reg, None if model == "default" else model, local_config=lcfg
+            )
+            if not local_entry and executor is None:
+                attempts.append({"target": f"local/{model}", "rejected": "local model unavailable"})
+                continue
+            eff_model = local_entry["model"] if local_entry else model
+            executable = None
+        else:
+            row = find_cli_row(raw_cli, reg)
+            if not row:
+                attempts.append({"target": f"{raw_cli}/{model}", "rejected": f"unknown CLI {raw_cli!r}"})
+                continue
+            cli_id = row["id"]
+            eff_model = model
+            local_entry = None
+            executable = discovered.get(cli_id)
+
+        try:
+            check_policy(reg, row["kind"], cli_id, eff_model)
+            _check_executable_stem_policy(executable, eff_model, reg)
+        except PolicyError as exc:
+            attempts.append({"target": f"{cli_id}/{eff_model}", "rejected": str(exc)})
+            continue
+
+        brain = infer_brain_family(eff_model, provider=canon_cli, driver=row["kind"], cli_id=cli_id, registry=reg)
+        nature_err = _check_task_nature_guard(
+            mode_id, task_nature, canon_cli, brain, row["kind"], reg, allow_local_critical=allow_local_critical
+        )
+        if nature_err:
+            attempts.append({"target": f"{cli_id}/{eff_model}", "rejected": nature_err})
+            continue
+
+        q_stat, q_key, _ = interface_status(
+            lcfg, provider=canon_cli, driver=row["kind"], cli_id=cli_id, model=eff_model, registry=reg
+        )
+        if q_stat in BLOCKING_STATUSES:
+            attempts.append({"target": f"{cli_id}/{eff_model}", "rejected": f"local_config {q_stat} ({q_key})"})
+            continue
+        if not is_local and not executable and executor is None:
+            attempts.append({"target": f"{cli_id}/{eff_model}", "rejected": f"CLI {cli_id!r} not installed"})
+            continue
+
+        cand = {"cliId": cli_id, "provider": canon_cli, "driverKind": row["kind"], "model": eff_model, "brainFamily": brain}
+        ctx = slot_alloc(canon_cli, q_stat, deadline=deadline) if slot_alloc else nullcontext()
+
+        try:
+            with _timed_lock(root_lock, deadline), ctx:
+                rem = _remaining_or_raise(deadline, "after acquiring slot")
+                b_stat = breaker_status(cand, read_state(), registry=reg)
+                if b_stat["state"] == "open":
+                    attempts.append({
+                        "target": f"{cli_id}/{eff_model}",
+                        "rejected": f"breaker:open ({b_stat['reason']}, retryAfterSec={b_stat['retryAfterSec']})",
+                    })
                     continue
-                allowed = [p for w in writers for p in w["owned"]] if access == "write" else []
-                futures[pool.submit(work, job, allowed)] = i
-            for future in concurrent.futures.as_completed(futures):
-                i = futures[future]
+
+                base_timeout = float(job.get("timeout", 120 if is_local else 300))
+                eff_timeout = min(base_timeout, rem) if rem is not None else base_timeout
+                canary_keys = None
+                if b_stat["state"] == "half_open":
+                    lease_ttl = max(120.0, eff_timeout + 30.0)
+                    lease = acquire_canary_lease(cand, owner=job_id, registry=reg, ttl=lease_ttl)
+                    if not lease["granted"]:
+                        attempts.append({"target": f"{cli_id}/{eff_model}", "rejected": "breaker:half_open_canary_busy"})
+                        continue
+                    canary_keys = lease.get("matchedKeys") or lease.get("matchedKey")
+
                 try:
-                    results[i] = future.result()
-                except Exception as exc:
-                    results[i] = {"exitCode": 1, "output": str(exc)}
-    codes = [r["exitCode"] for r in results]
-    return {"exitCode": 3 if 3 in codes else next((c for c in codes if c), 0), "jobs": results}
+                    before = guardrails.snapshot(profile.root)
+                    # Re-check hard deadline AFTER snapshot immediately before launching executor!
+                    rem_exec = _remaining_or_raise(deadline, "after workspace snapshot")
+                    eff_timeout = min(base_timeout, rem_exec) if rem_exec is not None else base_timeout
+                    start = time.monotonic()
+                    outcome = None
+                    err_line = ""
+                    structured = False
+                    try:
+                        if executor is not None:
+                            result = executor(row, executable, {**tgt, "model": eff_model}, folder, full_prompt, readonly, job, profile)
+                        elif is_local:
+                            # record=False so submit audits workspace FIRST and records ONCE with structured reason!
+                            result = transport_local.run_local(
+                                local_entry,
+                                full_prompt,
+                                timeout=eff_timeout,
+                                local_config=lcfg,
+                                record=False,
+                                deadline=deadline,
+                                registry=reg,
+                            )
+                            if result.get("reason"):
+                                outcome = result["reason"]
+                                err_line = str(result.get("output") or "")
+                        else:
+                            result = _execute_target(
+                                row, executable, tgt, folder, full_prompt, readonly, job, profile,
+                                timeout=eff_timeout, abs_write_paths=abs_write_paths, deadline=deadline,
+                            )
+                    except _BudgetTimeoutError as exc:
+                        outcome = "budget_timeout"
+                        err_line = str(exc)
+                        result = {"exitCode": 1, "output": str(exc), "stderr": ""}
+                    except transport_acp.RpcError as exc:
+                        outcome, err_line, structured = _classify_rpc_error(exc)
+                        result = {"exitCode": 1, "output": str(exc), "stderr": str(exc)}
+                    except subprocess.TimeoutExpired as exc:
+                        tout_out = _decode_stream(exc.stdout).strip()
+                        tout_err = _decode_stream(exc.stderr).strip()
+                        det, err_line, structured = classify_error(1, tout_out, tout_err, is_timeout=True)
+                        outcome = det if det == "quota" else "timeout"
+                        result = {"exitCode": 1, "output": tout_out or str(exc), "stderr": tout_err}
+                    except TimeoutError as exc:
+                        det, err_line, structured = classify_error(1, "", str(exc), is_timeout=True)
+                        outcome = det if det == "quota" else "timeout"
+                        result = {"exitCode": 1, "output": str(exc), "stderr": ""}
+                    except Exception as exc:
+                        outcome = "error"
+                        err_line = str(exc)
+                        result = {"exitCode": 1, "output": str(exc), "stderr": ""}
+
+                    latency = round((time.monotonic() - start) * 1000)
+                    after = guardrails.snapshot(profile.root)
+                    changed = guardrails.changed_paths(before, after)
+                    bad = _violations(before, after, snap_allowed, profile, snap_root)
+
+                    # Audit ALWAYS completes BEFORE any success event is recorded!
+                    if bad:
+                        result = {**result, "exitCode": 3, "violations": bad}
+                        record_event(
+                            f"{canon_cli}/{eff_model}",
+                            "error",
+                            task_tag=task_tag,
+                            latency_ms=latency,
+                            driver=row["kind"],
+                            scope="model",
+                            note="workspace_violation",
+                            source="local" if is_local else "cli",
+                            registry=reg,
+                        )
+                        attempts.append({"target": f"{cli_id}/{eff_model}", "exitCode": 3, "outcome": "violation", "violations": bad})
+                        viol_resp = {
+                            **result,
+                            "jobId": job_id,
+                            "target": f"{cli_id}/{eff_model}",
+                            "outcome": "violation",
+                            "latencyMs": latency,
+                            "attempts": attempts,
+                        }
+                        if not readonly and changed:
+                            viol_resp["recoveryRequired"] = True
+                        return viol_resp
+
+                    # H4: Post-execution hard budget recheck (after audit!) — NEVER mark overshot execution as success!
+                    if outcome == "budget_timeout" or (deadline is not None and time.monotonic() > deadline):
+                        attempts.append({
+                            "target": f"{cli_id}/{eff_model}",
+                            "exitCode": 1,
+                            "outcome": "timeout",
+                            "canary": bool(canary_keys),
+                            "latencyMs": latency,
+                        })
+                        tout_resp = {
+                            "jobId": job_id,
+                            "exitCode": 1,
+                            "status": "BUDGET_TIMEOUT",
+                            "target": f"{cli_id}/{eff_model}",
+                            "latencyMs": latency,
+                            "attempts": attempts,
+                            "reason": err_line or "Exceeded hard budget.maxSeconds during execution",
+                        }
+                        if not readonly and changed:
+                            tout_resp["recoveryRequired"] = True
+                        return tout_resp
+
+                    if outcome is None:
+                        outcome, err_line, structured = classify_error(
+                            result.get("exitCode", 1), result.get("output", ""), result.get("stderr", "")
+                        )
+                    ev_outcome = "success" if (outcome is None and result.get("exitCode") == 0) else (outcome or "error")
+                    ev_scope = None if (ev_outcome == "quota" and structured) else ("model" if ev_outcome != "success" else None)
+
+                    ev = record_event(
+                        f"{canon_cli}/{eff_model}",
+                        ev_outcome,
+                        task_tag=task_tag,
+                        latency_ms=latency,
+                        driver=row["kind"],
+                        scope=ev_scope,
+                        error_text=err_line if structured else "",
+                        source="local" if is_local else "cli",
+                        registry=reg,
+                    )
+                    attempts.append({
+                        "target": f"{cli_id}/{eff_model}",
+                        "exitCode": result.get("exitCode", 1),
+                        "outcome": ev_outcome,
+                        "canary": bool(canary_keys),
+                        "latencyMs": latency,
+                    })
+                    if ev_outcome == "success":
+                        return {
+                            **result,
+                            "jobId": job_id,
+                            "target": f"{cli_id}/{eff_model}",
+                            "transport": "local" if is_local else row["kind"],
+                            "outcome": "success",
+                            "canaryRecovered": bool(canary_keys),
+                            "latencyMs": latency,
+                            "attempts": attempts,
+                        }
+                    # Writable shard partially modified before failing -> stop immediately (NEVER fallback onto dirty shard!).
+                    if not readonly and changed:
+                        return {
+                            **result,
+                            "jobId": job_id,
+                            "target": f"{cli_id}/{eff_model}",
+                            "outcome": ev_outcome,
+                            "recoveryRequired": True,
+                            "breaker": ev.get("breaker"),
+                            "attempts": attempts,
+                        }
+                finally:
+                    if canary_keys:
+                        release_canary_lease(canary_keys, owner=job_id)
+        except _BudgetTimeoutError as exc:
+            return {"jobId": job_id, "exitCode": 1, "status": "BUDGET_TIMEOUT", "attempts": attempts, "reason": str(exc)}
+
+    return {
+        "jobId": job_id,
+        "exitCode": 1,
+        "status": "TARGET_UNAVAILABLE",
+        "attempts": attempts,
+        "reason": "所有显式指定目标均被政策、禁忌、熔断或运行错误阻断；请根据 attempts 实况由主控决定新目标。",
+    }
+
+
+def submit_batch(plan, *, registry=None, local_cfg=None, executor=None):
+    """Execute a batch of explicit jobs with hard runtime budgets & per-shard workspace attribution."""
+    # H4: Establish monotonic start clock FIRST before ANY registry/config/disk work!
+    entry_now = time.monotonic()
+    if not isinstance(plan, dict) or not isinstance(plan.get("jobs"), list) or not plan["jobs"]:
+        raise ValueError("Plan requires a non-empty 'jobs' array")
+    jobs = plan["jobs"]
+
+    budget = plan.get("budget") or {}
+    if not isinstance(budget, dict):
+        raise ValueError("Plan 'budget' must be an object")
+    max_agents = budget.get("maxAgents")
+    if max_agents is not None:
+        if not isinstance(max_agents, int) or isinstance(max_agents, bool) or max_agents < 1:
+            raise ValueError("budget.maxAgents must be a positive integer")
+        if len(jobs) > max_agents:
+            raise PolicyError(f"Budget exceeded: {len(jobs)} jobs > budget.maxAgents={max_agents}")
+    max_seconds = budget.get("maxSeconds")
+    if max_seconds is not None and (
+        not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool) or not math.isfinite(max_seconds) or max_seconds <= 0
+    ):
+        raise ValueError("budget.maxSeconds must be a positive number")
+    deadline = (entry_now + float(max_seconds)) if max_seconds is not None else None
+
+    reg = load_registry() if registry is None else registry
+    lcfg = read_local_config() if local_cfg is None else local_cfg
+
+    # M1: Complete atomic preflight validation for ALL jobs BEFORE spawning ANY worker thread!
+    all_modes = modes.load_modes(reg)
+    discovered = discover_clis(reg)
+    write_jobs = []
+    job_snap_roots = []
+    for j in jobs:
+        if not isinstance(j, dict):
+            raise PolicyError("Every job in 'jobs' must be a JSON object")
+        m_id = str(j.get("mode") or "investigate").strip()
+        if m_id not in all_modes:
+            raise PolicyError(f"Unknown mode {m_id!r}; expected one of {sorted(all_modes)}")
+        j_card = all_modes[m_id]
+        ro = j_card["access"] == "read"
+        _validate_contract_fields(j, readonly=ro, card=j_card)
+        j_targets = _normalize_targets(j)
+        _validate_primary_target(j_targets[0], reg, discovered, executor=executor)
+        prof = project_profile.load_profile(j.get("folder") or ".", registry=reg)
+        s_root = guardrails.snapshot_root(prof.root)
+        job_snap_roots.append((prof, s_root))
+        if not ro:
+            write_jobs.append((j, prof, s_root))
+
+    # H2: Serialize jobs sharing a writable SNAPSHOT root (git toplevel or folder) so EVERY shard
+    # has exact, non-overlapping write attribution! Distinct git worktrees remain 100% concurrent.
+    root_locks = {}
+    if write_jobs:
+        if len(write_jobs) >= 2 and not str(plan.get("contract") or "").strip():
+            raise PolicyError("Parallel writable jobs require a shared 'contract' string")
+        by_snap_root = {}
+        for j, prof, s_root in write_jobs:
+            project_profile.validate_write_paths([{"writePaths": j["writePaths"]}], prof)
+            snap_paths = _to_snapshot_coords(
+                [project_profile.relative_name(p) for p in j["writePaths"]], prof.root, s_root
+            )
+            by_snap_root.setdefault(s_root, []).append({"writePaths": snap_paths})
+        for s_root, snap_shards in by_snap_root.items():
+            # Cross-shard non-overlap check in unified snapshot-root coordinates!
+            project_profile.validate_write_paths(snap_shards, project_profile.Profile(s_root))
+            root_locks[s_root] = threading.Lock()
+
+    # H4: If registry/preflight work already exhausted hard budget, return BUDGET_TIMEOUT with ZERO launches!
+    if deadline is not None and time.monotonic() >= deadline:
+        results = [
+            {
+                "jobId": str(j.get("id") or f"job-{i}"),
+                "exitCode": 1,
+                "status": "BUDGET_TIMEOUT",
+                "attempts": [],
+                "reason": "Exceeded hard budget.maxSeconds during batch preparation",
+            }
+            for i, j in enumerate(jobs)
+        ]
+        return {"status": "PARTIAL_FAILURE", "exitCode": 1, "count": len(results), "results": results}
+
+    max_par = (reg.get("policies") or {}).get("maxParallel") or {}
+    cap = int(max_par.get("write", 6) if write_jobs else max_par.get("readonly", 10))
+    workers = max(1, min(len(jobs), cap))
+    alloc = _slot_allocator(reg)
+    results = [None] * len(jobs)
+
+    def run_one(idx, item, s_root):
+        return idx, submit(
+            item,
+            registry=reg,
+            local_cfg=lcfg,
+            slot_alloc=alloc,
+            root_lock=root_locks.get(s_root),
+            executor=executor,
+            deadline=deadline,
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(run_one, i, j, job_snap_roots[i][1]) for i, j in enumerate(jobs)]
+        for fut in as_completed(futs):
+            idx, res = fut.result()
+            results[idx] = res
+
+    violations = [v for r in results for v in (r.get("violations") or [])]
+    has_violation = bool(violations) or any(r.get("exitCode") == 3 for r in results)
+    failed = has_violation or any(r.get("exitCode", 1) != 0 for r in results)
+    out = {
+        "status": "VIOLATION" if has_violation else ("PARTIAL_FAILURE" if failed else "OK"),
+        "exitCode": 3 if has_violation else int(failed),
+        "count": len(results),
+        "results": results,
+    }
+    if violations:
+        out["violations"] = violations
+    return out

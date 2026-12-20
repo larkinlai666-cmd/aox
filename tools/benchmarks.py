@@ -25,13 +25,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .state import atomic_json, file_lock, state_dir
+from engine.state import atomic_json, file_lock, state_dir
 
 SCHEMA = "aox-benchmarks/3"
 CACHE_FILE = "benchmark_cache.json"
 LOCK_FILE = ".benchmark_cache.lock"
 DEFAULT_TTL_DAYS = 7
-USER_AGENT = "aox-benchmarks/0.7"
+USER_AGENT = "aox-benchmarks/1.0"
 
 EPOCH_ECI_URL = "https://epoch.ai/data/eci_scores.csv"
 HF_FILTER_BASE = "https://datasets-server.huggingface.co/filter"
@@ -860,7 +860,7 @@ def benchmark_cache_status(cache=None, *, now=None):
             "ageDays": None,
             "modelCount": 0,
             "sources": {},
-            "note": "本机尚未拉取外部权威榜缓存（运行 aox bench refresh 获取），当前使用仓库内置离线快照。",
+            "note": "本机尚未拉取外部权威榜缓存（运行 aox bench refresh 获取），模型将以 unrated 展示由主控自主判断。",
         }
     now_ts = int(time.time()) if now is None else int(now)
     fetched = int(data["fetchedAt"])

@@ -1,4 +1,4 @@
-"""Read the small, flat front-matter dialect used by AOX cards."""
+"""Read the small, flat front-matter dialect used by AOX primitive cards."""
 import json
 import re
 from pathlib import Path
@@ -7,12 +7,14 @@ from . import ROOT
 from .state import state_dir
 
 
-def load_modes(registry, root=ROOT, overrides=True):
+def load_modes(registry=None, root=ROOT, overrides=True):
     folders = [Path(root) / "modes"]
     if overrides:
         folders.append(state_dir() / "modes")
     cards = {}
     for folder in folders:
+        if not folder.is_dir():
+            continue
         for path in sorted(folder.glob("*.md")):
             raw = path.read_text(encoding="utf-8-sig")
             match = re.fullmatch(r"---\r?\n(.*?)\r?\n---\r?\n(.*)", raw, re.S)
@@ -24,10 +26,14 @@ def load_modes(registry, root=ROOT, overrides=True):
                 if not sep or not val.strip() or not key.isidentifier() or key in card:
                     raise ValueError(f"Invalid or duplicate field in {path}: {line}")
                 card[key] = val.strip()
-            if (card.get("id") != path.stem or card.get("default_role") not in registry["roles"]
-                    or card.get("access") not in {"read", "write"} or not card.get("output")
-                    or not card.get("name") or not card.get("max_rounds", "").isdigit()
-                    or int(card["max_rounds"]) < 1):
+            if (
+                card.get("id") != path.stem
+                or card.get("access") not in {"read", "write"}
+                or not card.get("output")
+                or not card.get("name")
+                or not card.get("max_rounds", "").isdigit()
+                or int(card["max_rounds"]) < 1
+            ):
                 raise ValueError(f"Invalid mode metadata: {path}")
             for key in ("exec", "diff"):
                 if card.get(key) not in ("true", "false"):
@@ -50,8 +56,11 @@ def compose_prompt(card, task, profile=None, diff=None, round_number=1, write_pa
     if round_number > 1 and card["followup"]:
         blocks.append(card["followup"])
     blocks.extend([task, "[运行约束]", "禁止再派子代理。"])
-    blocks.append("工作区严格只读。" if card["access"] == "read" else
-                  "仅可写入独占路径：" + json.dumps(write_paths, ensure_ascii=False))
+    blocks.append(
+        "工作区严格只读。"
+        if card["access"] == "read"
+        else "仅可写入独占路径：" + json.dumps(write_paths, ensure_ascii=False)
+    )
     if not card["exec"]:
         blocks.append("禁止执行项目命令。")
     if profile:

@@ -5,7 +5,6 @@ output: changes
 access: write
 exec: true
 diff: false
-default_role: builder-fast
 max_rounds: 2
 after: 核验零越界写入、重跑关键验证命令、裁定跨片冲突后，由主控单点刷新共享台账与合入提交
 ---

@@ -53,9 +53,11 @@ class RpcError(RuntimeError):
 
 
 class Client:
-    def __init__(self, proc, timeout, readonly, folder, write_paths, profile):
+    def __init__(self, proc, timeout, readonly, folder, write_paths, profile, *, deadline=None):
         self.proc = proc
-        self.deadline = time.monotonic() + timeout
+        now_m = time.monotonic()
+        t_dead = now_m + timeout
+        self.deadline = min(t_dead, deadline) if deadline is not None else t_dead
         self.readonly = readonly
         self.folder = Path(folder).resolve()
         self.write_paths = [Path(p).resolve() for p in write_paths]
@@ -90,12 +92,17 @@ class Client:
             raise RuntimeError("ACP disconnected: " + self.errors.decode(errors="replace")) from exc
 
     def request(self, method, params):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError(f"ACP deadline exceeded before {method}")
         self.sequence += 1
         seq = self.sequence
         self.send({"id": seq, "method": method, "params": params})
         while True:
+            rem = self.deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"ACP timeout during {method}")
             try:
-                line = self.incoming.get(timeout=max(0, self.deadline - time.monotonic()))
+                line = self.incoming.get(timeout=rem)
             except queue.Empty as exc:
                 raise TimeoutError(f"ACP timeout during {method}") from exc
             if line is None:
@@ -152,7 +159,8 @@ class Client:
 
     def configure(self, session, model, effort):
         configs = session.get("configOptions", [])
-        settings = [("model", [model]), ("effort", [effort])]
+        eff_model = None if model in {None, "", "default"} else model
+        settings = [("model", [eff_model]), ("effort", [effort])]
         if self.readonly:
             settings.append(("mode", ["read-only", "readonly", "plan", "ask"]))
         for category, choices in settings:
@@ -213,9 +221,14 @@ class Client:
 
 
 def run_acp(argv, folder, prompt, *, model, effort=None, readonly=True, session_id=None,
-            timeout=300, write_paths=(), profile=None):
+            timeout=300, write_paths=(), profile=None, deadline=None):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("ACP deadline exceeded before process launch")
     with start_process(argv, folder) as proc:
-        client = Client(proc, timeout, readonly, folder, write_paths, profile)
+        if deadline is not None and time.monotonic() >= deadline:
+            kill_tree(proc)
+            raise TimeoutError("ACP deadline exceeded after process launch")
+        client = Client(proc, timeout, readonly, folder, write_paths, profile, deadline=deadline)
         try:
             return client.turn(folder, prompt, model, effort, session_id)
         finally:

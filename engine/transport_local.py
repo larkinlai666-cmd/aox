@@ -11,7 +11,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from .local_config import BLOCKING_STATUSES, interface_status, read_local_config
 from .registry import PolicyError, check_policy, load_registry
-from .state import record_outcome
+from .state import record_event
 
 
 DRAFT = "本地模型初稿，关键结论须由主控核验。"
@@ -45,7 +45,7 @@ def _tier(size):
     return "medium" if size <= 40 else "large"
 
 
-def _probe(endpoint):
+def _probe(endpoint, *, deadline=None):
     if isinstance(endpoint, str):
         endpoint = {"url": endpoint}
     try:
@@ -60,8 +60,14 @@ def _probe(endpoint):
     for protocol, route, field in (("ollama", "/api/tags", "models"), ("openai", "/v1/models", "data")):
         if kind not in (protocol, "auto"):
             continue
+        eff_timeout = timeout
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            eff_timeout = min(timeout, rem)
         try:
-            rows = _request(base + route, timeout)[field]
+            rows = _request(base + route, eff_timeout)[field]
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -95,7 +101,9 @@ def _endpoint_list(value):
     return value if isinstance(value, (tuple, list)) else []
 
 
-def discover_local_models(registry, extra_endpoints=None):
+def discover_local_models(registry, extra_endpoints=None, *, deadline=None):
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     endpoints = [*registry.get("localEndpoints", []), *_endpoint_list(os.getenv("AOX_LOCAL_ENDPOINTS", "")),
                  *_endpoint_list(extra_endpoints)]
     endpoints = list({json.dumps(e, sort_keys=True): e for e in endpoints}.values())
@@ -103,7 +111,7 @@ def discover_local_models(registry, extra_endpoints=None):
         return []
     found = {}
     with ThreadPoolExecutor(max_workers=min(8, len(endpoints))) as pool:
-        for entries in pool.map(_probe, endpoints):
+        for entries in pool.map(lambda ep: _probe(ep, deadline=deadline), endpoints):
             for entry in entries:
                 found.setdefault((entry["endpoint"], entry["kind"], entry["model"]), entry)
     return list(found.values())
@@ -131,9 +139,9 @@ def select_model(entries, registry, model=None, local_config=None):
                default=None)
 
 
-def run_local(model_entry, prompt, *, system_prompt="", timeout=120, local_config=None):
+def run_local(model_entry, prompt, *, system_prompt="", timeout=120, local_config=None, record=True, deadline=None, registry=None):
     model, endpoint, kind = (model_entry[k] for k in ("model", "endpoint", "kind"))
-    reg = load_registry()
+    reg = load_registry() if registry is None else registry
     check_policy(reg, "local", "local", model)
     cfg = read_local_config() if local_config is None else local_config
     q_status, q_key, _ = interface_status(
@@ -142,15 +150,21 @@ def run_local(model_entry, prompt, *, system_prompt="", timeout=120, local_confi
     if q_status in BLOCKING_STATUSES:
         raise PolicyError(f"Local model {model!r} is marked {q_status} ({q_key}) in local_config")
     started = time.monotonic()
+    eff_timeout = timeout
+    if deadline is not None:
+        rem = deadline - started
+        if rem <= 0:
+            raise TimeoutError("Exceeded hard budget.maxSeconds before local HTTP request")
+        eff_timeout = min(timeout, rem)
     reason = None
     try:
         messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
         messages.append({"role": "user", "content": prompt})
         payload = dict(model=model, messages=messages, stream=False)
         if kind == "ollama":
-            output = _request(endpoint + "/api/chat", timeout, payload)["message"]["content"]
+            output = _request(endpoint + "/api/chat", eff_timeout, payload)["message"]["content"]
         elif kind == "openai":
-            response = _request(endpoint + "/v1/chat/completions", timeout, payload)
+            response = _request(endpoint + "/v1/chat/completions", eff_timeout, payload)
             output = response["choices"][0]["message"]["content"]
         else:
             raise ValueError(f"Unknown HTTP protocol {kind}")
@@ -165,10 +179,26 @@ def run_local(model_entry, prompt, *, system_prompt="", timeout=120, local_confi
         else:
             reason = "error"
     latency = round((time.monotonic() - started) * 1000)
-    record_outcome("local/" + model, reason is None, latency, reason)
-    return dict(exitCode=int(reason is not None), output=output, model=model, endpoint=endpoint,
-                costClass="zero-token", tokensCost=0, latencyMs=latency,
-                draftNotice=model_entry.get("draftNotice") or DRAFT)
+    if record:
+        record_event(
+            "local/" + model,
+            "success" if reason is None else reason,
+            task_tag="local",
+            latency_ms=latency,
+            source="local",
+            registry=reg,
+        )
+    return dict(
+        exitCode=int(reason is not None),
+        reason=reason,
+        output=output,
+        model=model,
+        endpoint=endpoint,
+        costClass="zero-token",
+        tokensCost=0,
+        latencyMs=latency,
+        draftNotice=model_entry.get("draftNotice") or DRAFT,
+    )
 
 
 def offload_batch(items, instruction, *, registry=None, model=None, workers=None, timeout=120):

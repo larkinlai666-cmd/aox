@@ -1,13 +1,12 @@
 {
-  "schema": "aox-user-policy/4",
+  "schema": "aox-user-policy/5",
   "id": "local-first",
-  "title": "本地高配算力优先策略包（线上大脑 + 本地零 Token 批量卸载）",
-  "description": "适用于配备大内存/独立显卡本地模型（如 Ollama / LM Studio / vLLM Qwen 32B-72B）的设备：提高本地并发批处理上限，优先把重复性初筛、摘要降噪与定时预处理卸载至本地零 Token 模型，保留线上旗舰模型用于架构拍板与核心工程。",
+  "title": "本地高配算力优先策略包",
+  "description": "适用于配备大内存/独立显卡本地模型（Ollama / LM Studio / vLLM）的设备：提高本地并发批处理上限，优先把重复性初筛、摘要降噪与预处理卸载至本地零 Token 模型。",
   "policies": {
     "maxParallel": {
       "readonly": 10,
       "write": 6,
-      "advisor": 1,
       "localBatch": 4
     }
   },

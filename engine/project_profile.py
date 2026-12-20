@@ -92,8 +92,13 @@ def _matches(path, patterns, *, descendants=False, basename=False):
     return False
 
 
+def is_aox_meta_path(path):
+    parts = PurePosixPath(relative_name(str(path))).as_posix().casefold().split("/")
+    return any(p in {".git", ".aox"} for p in parts)
+
+
 def is_readonly_path(path, project_profile=None):
-    return _matches(path, (project_profile or {}).get("readonly_paths", []))
+    return is_aox_meta_path(path) or _matches(path, (project_profile or {}).get("readonly_paths", []))
 
 
 def is_protected_read_file(path, project_profile=None):
@@ -114,8 +119,8 @@ def validate_write_paths(shards, project_profile=None):
             raise PolicyError("Each writable shard needs an explicit writePaths list")
         for value in paths:
             name = relative_name(value)
-            if any(p.casefold() == ".git" for p in name.split("/")):
-                raise PolicyError("Git metadata is outside shard ownership")
+            if is_aox_meta_path(name):
+                raise PolicyError("Git and .aox metadata are strictly read-only and outside shard ownership")
             root = getattr(project_profile, "root", None)
             if root and Path(root, name).resolve() != Path(root, name):
                 raise PolicyError(f"Linked write path: {name}")

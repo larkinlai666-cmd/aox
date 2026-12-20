@@ -1,96 +1,45 @@
 ---
 name: aox
 metadata:
-  version: "0.7.0"
+  version: "1.0.0"
 description: >-
-  aox（Agent Orchestration Matrix · 开源通用、跨设备自适应多模型弹性编排武器）。面向任意项目类型与成熟 Agent 桌面端（T3 Code / Codex / Antigravity / Claude Code / OpenCode），坚持强 Agent 化约束与三源零 Key 公开权威评测（Epoch ECI + LMArena + Terminal-Bench 4.1），收敛为「1 智力分 + 4 项能力倾向（推理/工程/写作/调研）」，区分模型能力、大脑家族与壳子工具链，让当前最优秀模型与壳子承担最重要且最适合的工作、隔离弱模型；支持按任务切片动态扇出（突破 4 路、非审查任务显式允许同厂牌同模型并发多开）、按通道配额域（channel/brainFamily/model）自动熔断与热故障转移（failover）、五道护栏安全自检自更（update），并持久记录本机无额度接口、多模型 ACP 壳子登记与可替代生态位。
+  aox v1.0 · 信任前沿主控的 Agent 军团排兵布阵协议与极薄内核。围绕「让最适合的 Agent 干最擅长的事」
+  呈现能力画像、专长禁忌与三态实时健康度，引擎只守硬边界与对称自愈。
 ---
 
-# aox · 通用自适应多模型编排协议（v0.7.0）
+# aox · Agent 军团排兵布阵与极简编排协议（v1.0）
 
-**第一原则**：能力对齐优先于凑人数、**让当前最优秀的模型做最重要且最适合的事情、能力一般的模型绝不介入复杂工作**、**模型选型与并发路数彻底正交**（显式支持超 4 路与同厂牌同模型多实例并发）、**强 Agent 化约束**（云端成员须经成熟 Agent/ACP 壳子入列，`aox` 零云端密钥）。本协议本体保持开源中立，只引用抽象生态位、能力评级与复杂度门槛，绝不写死具体模型版本号；全部默认生态位与能力画像位于 [registry/providers.json](registry/providers.json)，个人红线通过 `presets/` → 本机 `policy.json` 叠加，本机无额度接口、多模型壳子登记、能力校准与生态位替代持久化于本机 `local_config.json`。
+**核心使命：让最适合的 Agent 干最擅长的事——把最难的核心任务交给对应维度最强、工具链最契合的强核，把独门情报留给专精通道，把弱模型/本地模型隔离在复杂工作之外。**
+**调度原则：你是当前工作区智力最高的主控。先独立思考再排兵布阵，绝不让脚本替你做死板判断。**
 
----
+## 一、排兵布阵 4 个判断（主控自主决策）
 
-## 一、开工三步法（评能力与阵容 → 守复杂度门禁 → 按需组阵）
+1. **值不值得展开？（默认单兵直出）**
+   自己直出更快更准或须上下文连贯时**不拆**；仅在物理独立切片可并行、需隔离调研噪音、或重大架构/交付需异源防盲区时展开。
+2. **谁最适合、开几个？（按 `missionView` 精准点将）**
+   委派前先跑 `observe`，直读 `missionView`（三源权威榜智力/四维倾向、`(CLI+Model)` 实操分、专长 `specialties` 与禁忌 `avoidFor`、本机衰减战绩、实时配额）：
+   - **重工程与硬伤审查**：锁定工程与终端工具链最强的 `S/A` 强核；**禁将重工程降级派给 `avoidFor: heavy-coding` 专精通道或弱模型**。
+   - **全网深研 vs 独门情报**：深研派给原生联网深读强核（非审查同厂牌合适就多开）；海外 X/社媒与红队点海外专精通道；中文社区点中文专精通道。
+   - **架构督导与终审**：优先达标**异源大脑家族**强核；无第二达标异源核时宁同脑干净上下文复核，不拉弱模型充数。
+   - **批量初筛/降噪**：有本地零 Token 或轻快模型时顺手卸载，不拿旗舰烧杂活。
+   - **宿主原生优先**：T3 用 `delegate_task`（显式 `target.model`、省 `runtimeMode`、禁轮询）；AGY 用原生子代理/`run_workflow`（仅用户显式触发 `/swarm` 时用 Swarm）；终端用 `aox submit`。
+3. **故障或停滞，何时切走？（分清原因、保现场）**
+   普通卡顿/超时仅短退避该模型并核现场；额尽按配额域退避并对同批同通道兄弟 `task_cancel` 止损，热切存活 `S/A` 强核（禁跨梯队降级）。支持热换脑的会话保上下文换模型，否则带交接包续作。
+4. **何时切回来？（禁凭记忆永久拉黑）**
+   新轮次重跑 `observe`：传感器有余量或静默期满进 `half_open` 时，原生宿主先 `health lease` 占单飞位再放 1 路试探——成功即 `report --outcome success` 回池，非额尽失败用 `health release` 释放。
 
-### 1. 先做模型当前能力判断与活体阵容盘点
+## 二、4 张原语卡与 4 条硬底线
 
-开工先观测当前可用算力（T3 端内调一次 `orchestrator_capabilities`；非 T3 端走 `engine/cli.py assess` 或 `plan`），同时读取本机 `local_config.json`（无额度接口、本机模型能力校准 `modelRatings`、已设定生态位替代）并向上探测 `<project>/.aox/profile.json`（遇 `.git` 或云盘根硬止步；项目层只叠加边界、不可改路由）。
+- 原语卡：[advise](modes/advise.md)（判断·只读）、[investigate](modes/investigate.md)（证据·只读）、[build](modes/build.md)（变更·独占写）、[review](modes/review.md)（裁决·只读带 diff）。
+- 硬底线：① 防递归（`AOX_ACTIVE=1`）、守 `policy.json` 红线与 `.aox/` 只读边界，重大架构变更先拍板；② 同根可写串行独立审计（并行写用独立 worktree + 半页契约与零重叠 `writePaths`），中断写用 `cancel` 核现场，共享台账主控单点刷新；③ 原生派发后用 `report`（附 `--event-id`/`--driver`）**对称记成败**（`submit` 自动记账勿重报）；④ 实质多 Agent 交付末附 1 行 `[aox]` 摘要。
 
-- **先剔除不可用项**：凡属政策红线（`policy.json`）、本机标记 `no_quota` / `disabled`、或处于运行期冷却（`state.json`，含账号级通道熔断 `channel/*` 与多模型壳子家族级熔断 `channel/family:<family>`）的接口，**零试探直接跳过**。
-- **同壳异脑 ≠ 同脑，且主力额尽严禁跨梯队降级平替（铁律）**：
-  - 异源独立性**只看模型大脑家族（`brainFamily`），绝不看 Provider 通道名**。多模型托管壳子内同时托管不同大脑家族时，跨家族模型之间就是**真异源**，绝不因“它与主控在同一个 Provider 下”而跳过它去选别的弱 Provider。
-  - 当主力工程通道额尽或熔断时，**必须优先挖空当前在线满血的全部 `S / A` 强核**（包括主控多模型壳子麾下托管的异源强核接管复杂审查/督导，以及同源或异源 `S / A` 强核接管复杂工程与并行分片），**严禁为了“凑另一个 Provider”把编码、重构或复杂审查降级平替给 `B / C` 级外部情报通道**；拿不准时直接调 `engine/cli.py failover` 或 `plan` 获取确定性替代目标，禁止肉眼盲猜平替。
-- **能力门槛严格高于异源偏好，且区分「纯模型 vs 模型+Agent 壳子工具链」边界（核心铁律）**：不做低效自评测；平时 0 联网直读本机外部权威榜缓存（`benchmark_cache.json`，由 `aox bench refresh` 拉取零 Key 公开权威源 Epoch ECI + LMArena 含 Search Arena + Terminal-Bench 4.1 生成，断网/过期自动回退仓库内置离线快照），只收敛看两件事——**当前智力水平（`intelligence`，锚定当前前沿天花板，决定 `S/A/B/C` 与 `high/medium/low` 准入门槛）**与**4 项能力倾向（`reasoning` 推理架构 / `coding` 工程实操，优先按「CLI 壳子 + 模型」组合分 / `writing` 写作表达 / `search` 联网调研与事实核验，结合壳子原生搜索与深读工具链）**，忽略吞吐与性价比噪音，按三级门禁分层派兵：
-
-| 工作复杂度 | 典型生态位 | 准入硬门槛 | 未达标一般模型的处置铁律 |
-| :--- | :--- | :--- | :--- |
-| **`high`（高复杂核心）** | `coordinator`（复杂统筹）、`advisor`（架构督导）、`builder-deep`（底层深改/重构/仿真）、`researcher`（全网深度调研与多源综合）、`reviewer-eng`（重磅硬伤终审）、`writer`（核心长文定稿） | 仅允许当前智力达前沿门槛且对应倾向达标的 `S / A` 强核；同梯队内优先派给**最契合该倾向与壳子工具链的顶配** | **硬隔离，绝不因“凑异源”让一般/轻快/本地/占位模型介入复杂工作！** 若全机无第二个达标异源强核，宁由当前最强模型同脑干净上下文独立复核（明示边界），也绝不拉弱模型充数 |
-| **`medium`（中复杂主力）** | `builder-fast`（敏捷脚本/单测/源码与数据验算）、`scout-global` / `scout-cn`（海外实时社媒 / 国内中文社区专精检索）、`reviewer-red`（常规反例压测） | 允许智力达中坚门槛的 `S / A / B` 模型；专精情报位优先匹配具备对应实时社媒/中文社区检索通道的专精模型 | 禁止 `C` 级弱模型、占位默认通道与本地小模型介入 |
-| **`low`（低复杂轻快）** | `scanner`（多文档并发扫读/交叉核对）、`local-worker`（批量初筛、降噪、分类打标、定时预处理） | 全档开放；优先留给轻模型或零 Token 本地模型，避免浪费 `S` 级前沿旗舰 | 仅无轻模型/本地模型时由上层模型兜底 |
-
-- **按真实可用阵容与高能力大脑数选择协作最优解**：
-  - **单核单档 / 单强核主导**（仅 1 个达到 `high` 门槛的大脑，哪怕同时接了其他一般/轻快异源模型）：复杂工作全部锁定在当前最强旗舰，仅在多独立写域并行或需防锚定偏见时开干净上下文复核（明示同脑）；一般/轻快模型只干 `scanner` 或其专精轻检索，绝不拉进复杂决策。
-  - **单厂多档**：旗舰档主控与复杂终审，轻快档并发扫读与常规分片。
-  - **双核异源**（≥2 个达到 `high` 门槛的异源大脑）：黄金互补分工 + 双脑盲推 / 异源督导 + 交叉硬伤审查；缺席的第三/四厂牌不硬凑。
-  - **多核专精**（≥3 个异源大脑）：按触发器精准点将，禁止全员走秀。
-  - **叠加本地零 Token 模型**：大批量低门槛重复预处理自动下沉 `local-worker`，线上高智力主控抽检定稿。
-  - **真异源以当前主控大脑家族动态计算**，不写死固定主控厂牌；全机无任何模型达到 `high` 门槛时，由相对最强模型降级小步承接并明示能力上限交用户把关。
-
-### 2. 核对可观测触发器（命中即展开，未命中则主控直出）
-
-- **触发 `advise`（精锐督导 · `advisor`）**：涉及新架构、0→1 系统/机制设计、多路线高代价选型；涉及不可逆变更（大重构、改 Schema、对外发布、改核心规范）；或同一疑难连续 2 轮未收敛。其中**重大 0→1 选型且具备 ≥2 个达标异源强核**时，可选走 `blind` 独立盲推收敛范式（先独立盲出防锚定 → 主控写明取舍依据合稿 → 必要时 ≤1–2 轮交叉审校）。
-- **人工拍板门禁（重型写前闸口）**：凡涉及新架构、不可逆变更或高代价选型，必须在呈交完整方案与取舍依据并**经用户明确拍板确认后**，才启动 `build` 写任务（常规小改动与明确修复无需繁琐打断）。
-- **触发 `build` / `investigate`（多线程主力 · `researcher` / `builder-*` / `scanner` / `scout-*`）**：涉及开放互联网深度调研、写代码、源码深查、数据分析/仿真；存在 ≥2 个物理独立模块、文件域或内外信源，并行明显更快更准；或需要对应专精检索生态位。**严禁把开放互联网市场/财报调研默认推给终端工程型 `builder-fast`**：全网深度调研优先派给具备原生联网深读工具链的 `researcher`（辅以 `scout-global` 海外实时社媒与 `scout-cn` 中文社区），`builder-fast` 仅在需要源码核查或脚本验算时出场。
-  - **并发扇出与同厂牌大胆多开原则**：并发总路数由**真实可并行的独立切片数**决定，不按接入厂牌数机械限死（可按需突破 4 路，默认只读并发上限 10 路、受控写并发上限 6 路）；**非审查类任务（`researcher` / `investigate` / `build` / `writer`）绝不刻意避让主控同厂牌**——只要当前最适合该维度的强核与原生壳子恰好与主控同厂牌，**显式允许并鼓励同厂牌同模型同时展开多个子实例**（只有 `advisor` 与 `reviewer-*` 才追求跨脑异源独立性）；严禁为了“凑齐不同厂牌”拉不适合的模型充数，也须避开宿主内置的无网只读沙箱子代理（T3 端内并发联网调研可走 `delegate_task` 显式指定具备实时联网工具链的同厂牌或异源高适配模型与档位）；仅对本机标为 `limited` 的接口收窄单通道并发（≤2 路）。
-- **触发 `local-worker`（本地零 Token 卸载）**：观测到在线本地模型且存在大批量/重复/定期低门槛预处理任务。
-- **触发 `review`（独立硬伤审查 · `reviewer-*` / `advisor`）**：实质性功能、重构或重磅方案交付前。
-- **全部未命中**：`coordinator` 单兵直接解决。
-
-### 3. 按 4 张正交原语卡自由组合
-
-开工 2–3 行播报当前阵容形态、高能力可用大脑与生态位分配（含任何无额度替代或弱模型隔离说明），按需组合：
-
-| 原语卡 | 产出物 | 写权限 | 核心用途 |
-| :--- | :--- | :--- | :--- |
-| [modes/advise.md](modes/advise.md) | 判断与规划 | 只读 | 高复杂前置督导（`supervise`）、双脑盲推（`blind`）、死结快问（`quick`） |
-| [modes/investigate.md](modes/investigate.md) | 事实与证据 | 只读 | 分域查码、数据取证、多文档并发扫描、内外情报与 `local-worker` 批量初筛 |
-| [modes/build.md](modes/build.md) | 代码或文档变更 | 可写 | 模块开发、脚本仿真、独立文档精修（受控写域，2～6 路并行，支持同厂牌多开） |
-| [modes/review.md](modes/review.md) | 对变更的裁决 | 只读 | 改动硬伤审查（自动带 diff）、底座审计、毒舌红队（二轮保留即结案） |
-
----
-
-## 二、本机无额度接口、能力校准与生态位替代
-
-严格区分三层状态，互不覆盖：
-1. **政策红线（`policy.json`）**：合规/个人禁用通道或白名单，不可绕过。
-2. **临时冷却与分级熔断（`state.json`）**：运行期 429/额尽/503/超时短时退避，跨同机所有会话共享、到期自动恢复；支持按通道配额域（`quotaScope`）分级熔断——共享订阅账号通道触发 `channel/*` 全通道熔断（绝不连环撞死同账号其他型号），多模型独立配额壳子触发 `channel/family:<family>` 家族级熔断（完整保留同壳其他满血大脑家族）；可随时用 `cooldown list/clear` 查看或提前解除。
-3. **本机持久配置（`local_config.json`）**：随机器持久保存（升级与切换预设永不覆盖），统一承载四类本机实情：
-   - **接口额度状态（`interfaces`）**：支持精确模型与通配（`available` / `limited` / `no_quota` / `disabled`）；`no_quota`/`disabled` 永久避让，`limited` 自动切轻档、避开批量杂活并收窄同通道并发。
-   - **多模型 Agent 壳子登记（`agents`）**：坚持强 Agent 化约束——无原生 CLI 的纯模型须装入成熟 ACP 壳子（如 `OpenCode` / `dsh`）并由壳子自身管理 API 认证与缓存，`aox` 仅通过 `config agent add <cli_id> <model>` 登记其托管模型 ID（零密钥落盘），即可自动入列参与评级、门禁与调度。
-   - **模型当前能力校准（`modelRatings`）**：优先级高于外部权威榜缓存；遇到刚发布未上榜的新模型或某模型近期异常需踢出复杂工作时，随时通过 `config rate set` 校准其智力分、4 项倾向（`reasoning`/`coding`/`writing`/`search`）或 `maxComplexity`（陌生未知且未上榜模型默认保守按 `B/medium` 准入，不自动放进复杂位）。
-   - **可替代生态位（`niches`）**：为受影响生态位设定有序替代者（模型、通道通配、`local-worker` 仅限只读低复杂位、或 `coordinator-native` 主控直出）；绑定复杂位时默认校验能力门槛（除非显式 `--force`）。
-   - **跨设备安全追新偏好（`preferences.autoUpdate`）**：默认 `notify`（仅零阻塞读本机 12 小时缓存提示有新版，不自动改仓）；开启 `stable`（追最新稳定 Release Tag）或 `main` 后，可通过 `update --auto`（及可选 OS 轻量定时任务）在干净主干上走隔离 `git archive` 预检 `self-check`（不通过绝不动 `HEAD`）+ `--ff-only` 合并 + 自动全机 `sync --apply`（局部同步失败可幂等续修），断网与脏工作区均静默跳过；`off` 彻底关闭探测。主控在 `show` / `assess` / `plan` 中看到 `updateNotice.updateAvailable=true` 时，若本机为 `stable`/`main` 可先跑 `update --auto`，若为 `notify` 仅在回复末尾轻提一句新版本即可。
-
----
-
-## 三、三条硬底线 + 柔性适配原则
-
-1. **防递归、边界与能力门禁**：子代理严禁再派单（引擎注入 `AOX_ACTIVE=1`）；只读原语与项目 `.aox` 声明的只读路径/共享台账不可越界写入；本机 `policy.json` 红线与复杂任务能力门禁严格执行。
-2. **督导反盲区与运行期热故障转移（Hot Failover SOP）**：派给 `advisor` 须按模式给简报——`supervise` 模式给 4 栏反盲区简报（用户原诉求、当前方案、主控最没把握的 2 点、被否决备选与刻意不做的事）；`blind`（0→1 盲推）模式仅给原始诉求、客观背景、硬约束与验收标准（不剧透主控方案）；两种模式均禁扫大仓。**运行中一旦任一子代理触发额度耗尽（429 / usage limit / 额度不足）、超时报错，或同批兄弟回传 / 用户唤醒后发现同通道子代理异常停滞**：① 立即调用 `engine/cli.py failover --failed <channel>/<model> --reason quota --role <role>`（T3 端内可附 `--caps` / `--host`）写入跨会话分级熔断并取得确定性最优 `S / A` 强核替代目标；② 若返回 `cancelSameChannel: true`，立刻对同批仍在运行或排队中的同通道（或同家族）未完成兄弟子代理调用 `task_cancel` 止损，绝不傻等其逐个超时死线程；③ 写任务半途中断须先核查工作区是否有脏改动再热重派新 `delegate_task`（不晾死现场、不退化选 `B / C` 级外部通道）；退化为同脑审查或低于能力门槛时必须明示边界；主控逐条回应采纳或驳回理由。（注：若子代理在宿主运行时静默挂死且未触发任何唤醒事件，属宿主平台边界，主控一旦被唤醒须第一时间执行上述 1–3 步止损接管。）
-3. **并行写基线、双轨收尾与透明派发账**：≥2 路并行写前须锁半页契约（含可执行验收条件），共享索引/台账由主控单点刷新；Git 仓派 `worktree` 前须清脏基线；云盘/非 Git 仓禁整库克隆，仅物理独立文件开放零重叠 `writePaths` 并行，零缓存污染；T3 端内 `delegate_task` 显式传 `target.model`、省略 `runtimeMode`、禁轮询、返工新开不 `t3_thread_send`。**验收收尾按交付物分轨**：① **代码仓库轨**完成变更摘要 + 自动测试/检查通过 + 用户确认后合入 + 清理临时环境/worktree；② **文档/策划/分析轨**完成成稿输出 + 核心数据、口径与结构版式人工复核 + 归档收尾。**每次实质交付末尾附 1 行 `[aox] ...` 派发账**。
-
----
-
-## 四、确定性引擎入口（成熟桌面端 Codex / Antigravity / Claude Code / OpenCode 直调，T3 端内按需调用）
+## 三、引擎入口
 
 ```bash
-# 基础观测、规划、热故障转移、冷却管理、安全自更、配置与单任务派发（离开 T3 时自动通过宿主环境变量识别主控，亦可用 --host 覆盖）
-python -B -X utf8 <skill_dir>/engine/cli.py <bench|assess|plan|failover|cooldown|update|config|setup|show|preset|resolve|run|local|diff|snapshot|recover|sync|doctor>
-
-# 非 T3 桌面端并发多路派单（支持突破 4 路与同厂牌多实例并发，stdin 管道免写临时文件；并行写须带 contract 与 acceptance）
-python -B -X utf8 <skill_dir>/engine/cli.py run --plan - <<'JSON'
-{"jobs":[{"mode":"investigate","folder":".","role":"builder-fast","prompt":"分片A"},{"mode":"investigate","folder":".","role":"builder-fast","prompt":"分片B"}]}
-JSON
+python -B -X utf8 <skill_dir>/engine/cli.py observe [--caps <caps.json>] [--host <ch/model>] [--folder .]
+python -B -X utf8 <skill_dir>/engine/cli.py report --target <ch/model> --outcome <success|quota|timeout|stalled|error> [--driver <drv>] [--event-id <id>] [--error-text "..."]
+python -B -X utf8 <skill_dir>/engine/cli.py health <list|lease|release|recover> [<ch/model>] [--owner <id>]
+python -B -X utf8 <skill_dir>/engine/cli.py probe [channel] [--active]
+python -B -X utf8 <skill_dir>/engine/cli.py submit <mode> <folder> "<prompt>" --cli <cli> --model <model>
+python -B -X utf8 <skill_dir>/engine/cli.py submit --plan - --max-agents 4 --max-seconds 300
 ```

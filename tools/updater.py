@@ -17,14 +17,14 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-from . import ROOT
-from .local_config import VALID_AUTO_UPDATE_MODES, read_local_config
-from .state import atomic_json, atomic_write, file_lock, is_cloud_root, read_state, state_dir, update_state
-from .transport_acp import kill_tree
+from engine import ROOT
+from engine.local_config import VALID_AUTO_UPDATE_MODES, read_local_config
+from engine.state import atomic_json, atomic_write, file_lock, is_cloud_root, read_state, state_dir, update_state
+from engine.transport_acp import kill_tree
 
 DEFAULT_GITHUB_REPO = "larkinlai666-cmd/aox"
 DEFAULT_CHECK_TTL_SECONDS = 43200  # 12 hours
-USER_AGENT = "aox-updater/0.7"
+USER_AGENT = "aox-updater/1.0"
 VALID_UPDATE_CHANNELS = ("stable", "main")
 
 _STABLE_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
