@@ -31,7 +31,7 @@ SCHEMA = "aox-benchmarks/3"
 CACHE_FILE = "benchmark_cache.json"
 LOCK_FILE = ".benchmark_cache.lock"
 DEFAULT_TTL_DAYS = 7
-USER_AGENT = "aox-benchmarks/0.6"
+USER_AGENT = "aox-benchmarks/0.7"
 
 EPOCH_ECI_URL = "https://epoch.ai/data/eci_scores.csv"
 HF_FILTER_BASE = "https://datasets-server.huggingface.co/filter"

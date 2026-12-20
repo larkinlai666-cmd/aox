@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlsplit
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from engine import ROOT, benchmarks, guardrails, local_config, planner, sync
+from engine import ROOT, benchmarks, guardrails, local_config, planner, sync, updater
 from engine.modes import load_modes
 from engine.project_profile import MACHINE_PATH
 from engine.registry import apply_preset, clear_preset, discover_clis, list_presets, load_registry, resolve, show_preset
@@ -173,6 +173,10 @@ def parser():
     aclr.add_argument("cli_id")
     agent.add_parser("list")
 
+    au = cfg.add_parser("auto-update")
+    au.add_argument("mode", choices=local_config.VALID_AUTO_UPDATE_MODES,
+                    help="Host auto-update preference: notify (default), stable (auto-track releases), main, or off")
+
     bench = sub.add_parser("bench").add_subparsers(dest="action", required=True)
     bref = bench.add_parser("refresh")
     bref.add_argument("--source", choices=("all", "epoch", "lmarena", "tbench"), default="all")
@@ -276,6 +280,23 @@ def parser():
         else:
             cmd.add_argument("--scan-dir", action="append", default=[])
             cmd.add_argument("--json", action="store_true")
+
+    upd = sub.add_parser(
+        "update",
+        description="Safe self-update check, 5-guard fast-forward upgrade, and lightweight OS schedule helper.",
+    )
+    upd.add_argument("--check", action="store_true", help="Read-only check for newer AOX release (3s timeout, 12h cached)")
+    upd.add_argument("--auto", action="store_true", help="Unattended auto-update honoring local_config autoUpdate mode")
+    upd.add_argument("--channel", choices=updater.VALID_UPDATE_CHANNELS, help="Update channel: stable (default) or main")
+    upd.add_argument("--repo", help="Explicit local AOX Git repository path (auto-detected if omitted)")
+    upd.add_argument("--dry-run", action="store_true", help="Preview update or schedule without mutating files")
+    upd.add_argument("--force", action="store_true", help="Bypass 12h check/auto throttle (never bypasses dirty/branch guards)")
+    upd.add_argument("--timeout", type=float, help="Network/git timeout seconds (default 3s for --check, 15s for update)")
+    upd.add_argument("--set-mode", choices=local_config.VALID_AUTO_UPDATE_MODES,
+                     help="Set host autoUpdate preference (notify/stable/main/off)")
+    upd.add_argument("--install-schedule", action="store_true", help="Install lightweight 12h OS background auto-update schedule")
+    upd.add_argument("--uninstall-schedule", action="store_true", help="Remove lightweight OS background auto-update schedule")
+    upd.add_argument("--interval-hours", type=int, help="Schedule interval in hours (1..168, used with --install-schedule)")
     return p
 
 
@@ -380,6 +401,10 @@ def _handle_config(args, reg):
             return {"configPath": str(local_config.config_path()), "cliId": cid, "cleared": existed, "localConfig": cfg}
         cfg = local_config.read_local_config()
         return {"configPath": str(local_config.config_path()), "agents": local_config.registered_agent_models(cfg)}
+
+    if section == "auto-update":
+        mode, cfg = local_config.set_auto_update_mode(args.mode)
+        return {"configPath": str(local_config.config_path()), "autoUpdate": mode, "localConfig": cfg}
 
     if section == "suggest":
         caps_raw = read_input(args.caps) if args.caps else None
@@ -503,6 +528,9 @@ def main(argv=None):
             reg = load_registry()
             caps_raw = read_input(args.caps) if args.caps else None
             result = planner.assess_fleet(reg, caps=caps_raw, host=args.host)
+            notice = updater.cached_update_notice(reg["version"])
+            if notice:
+                result["updateNotice"] = notice
         elif name == "plan":
             reg = load_registry()
             caps_raw = read_input(args.caps) if args.caps else None
@@ -516,6 +544,9 @@ def main(argv=None):
                 task_type=args.task_type,
                 light=args.light,
             )
+            notice = updater.cached_update_notice(reg["version"])
+            if notice:
+                result["updateNotice"] = notice
         elif name == "failover":
             reg = load_registry()
             caps_raw = read_input(args.caps) if args.caps else None
@@ -586,14 +617,20 @@ def main(argv=None):
             found = discover_clis(reg)
             local_models = transport_local.discover_local_models(reg)
             profile = record_observation(found, local_models)
-            state = (update_state(lambda s: s.update(discoveredClis=found)) if name == "setup" else read_state())
+            def _update_setup_state(s):
+                s["discoveredClis"] = found
+                if updater._is_valid_aox_git_repo(ROOT):
+                    s["sourceRepo"] = str(ROOT.resolve())
+            state = (update_state(_update_setup_state) if name == "setup" else read_state())
             lcfg = local_config.read_local_config()
             fleet = planner.collect_fleet(reg, discovered_clis=found, local_models=local_models,
                                           state=state, local_config=lcfg)
             fleet_summary = planner.classify_fleet(fleet, registry=reg)
             result = {"version": reg["version"], "stateDir": str(state_dir()), "discoveredClis": found,
+                      "sourceRepo": state.get("sourceRepo"),
                       "activePreset": reg["activePreset"], "localModels": local_models,
                       "localConfig": lcfg, "benchmarkStatus": fleet.get("benchmarkStatus"),
+                      "updateNotice": updater.cached_update_notice(reg["version"], local_config=lcfg),
                       "fleetSummary": fleet_summary,
                       "machineProfile": {"observedAt": profile["observedAt"], "metrics": profile["metrics"]},
                       "roles": reg["roles"], "cooldowns": state["cooldowns"], "modes": sorted(load_modes(reg))}
@@ -632,7 +669,45 @@ def main(argv=None):
             if not args.json:
                 for row in result:
                     print(row["status"], row["path"], ", ".join(row["differences"]))
+                notice = updater.cached_update_notice()
+                if notice:
+                    print("UPDATE_AVAILABLE", notice["latestTag"], notice["message"])
                 return code
+        elif name == "update":
+            if sum(bool(x) for x in (args.check, args.install_schedule, args.uninstall_schedule, args.set_mode)) > 1:
+                p.error("--check, --set-mode, --install-schedule, and --uninstall-schedule are mutually exclusive")
+            if args.interval_hours is not None and not args.install_schedule:
+                p.error("--interval-hours can only be used with --install-schedule")
+            if args.check and (args.auto or args.channel or args.dry_run):
+                p.error("--check cannot be combined with --auto, --channel, or --dry-run")
+            if args.set_mode and (args.auto or args.channel or args.dry_run or args.force):
+                p.error("--set-mode cannot be combined with --auto, --channel, --dry-run, or --force")
+            if (args.install_schedule or args.uninstall_schedule) and (args.auto or args.channel or args.force):
+                p.error("--install-schedule / --uninstall-schedule cannot be combined with --auto, --channel, or --force")
+            if args.set_mode:
+                mode, cfg = local_config.set_auto_update_mode(args.set_mode)
+                result = {"configPath": str(local_config.config_path()), "autoUpdate": mode, "localConfig": cfg}
+            elif args.install_schedule:
+                result = updater.install_update_schedule(
+                    repo=args.repo, dry_run=args.dry_run,
+                    interval_hours=12 if args.interval_hours is None else args.interval_hours,
+                )
+            elif args.uninstall_schedule:
+                result = updater.uninstall_update_schedule(dry_run=args.dry_run)
+            elif args.check:
+                result = updater.check_for_update(
+                    repo=args.repo, timeout=args.timeout if args.timeout is not None else 3.0, force=args.force
+                )
+            else:
+                result = updater.perform_update(
+                    channel=args.channel,
+                    repo=args.repo,
+                    auto=args.auto,
+                    dry_run=args.dry_run,
+                    force=args.force,
+                    timeout=args.timeout if args.timeout is not None else 15.0,
+                )
+                code = int(result.get("exitCode", 0))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return code
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:

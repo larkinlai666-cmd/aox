@@ -1,6 +1,6 @@
 {
   "schema": "aox-registry/4",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "capabilityBaselineDate": "2026-12-20",
   "benchmarkBaselineSources": ["epoch-eci", "lmarena", "terminal-bench"],
   "benchmarkAliases": {

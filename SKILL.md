@@ -1,12 +1,12 @@
 ---
 name: aox
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
 description: >-
-  aox（Agent Orchestration Matrix · 开源通用、跨设备自适应多模型弹性编排武器）。面向任意项目类型与成熟 Agent 桌面端（T3 Code / Codex / Antigravity / Claude Code / OpenCode），坚持强 Agent 化约束与三源零 Key 公开权威评测（Epoch ECI + LMArena + Terminal-Bench 4.1），收敛为「1 智力分 + 4 项能力倾向（推理/工程/写作/调研）」，区分模型能力、大脑家族与壳子工具链，让当前最优秀模型与壳子承担最重要且最适合的工作、隔离弱模型；支持按任务切片动态扇出（突破 4 路、非审查任务显式允许同厂牌同模型并发多开）、按通道配额域（channel/brainFamily/model）自动熔断与热故障转移（failover），并持久记录本机无额度接口、多模型 ACP 壳子登记与可替代生态位。
+  aox（Agent Orchestration Matrix · 开源通用、跨设备自适应多模型弹性编排武器）。面向任意项目类型与成熟 Agent 桌面端（T3 Code / Codex / Antigravity / Claude Code / OpenCode），坚持强 Agent 化约束与三源零 Key 公开权威评测（Epoch ECI + LMArena + Terminal-Bench 4.1），收敛为「1 智力分 + 4 项能力倾向（推理/工程/写作/调研）」，区分模型能力、大脑家族与壳子工具链，让当前最优秀模型与壳子承担最重要且最适合的工作、隔离弱模型；支持按任务切片动态扇出（突破 4 路、非审查任务显式允许同厂牌同模型并发多开）、按通道配额域（channel/brainFamily/model）自动熔断与热故障转移（failover）、五道护栏安全自检自更（update），并持久记录本机无额度接口、多模型 ACP 壳子登记与可替代生态位。
 ---
 
-# aox · 通用自适应多模型编排协议（v0.6.0）
+# aox · 通用自适应多模型编排协议（v0.7.0）
 
 **第一原则**：能力对齐优先于凑人数、**让当前最优秀的模型做最重要且最适合的事情、能力一般的模型绝不介入复杂工作**、**模型选型与并发路数彻底正交**（显式支持超 4 路与同厂牌同模型多实例并发）、**强 Agent 化约束**（云端成员须经成熟 Agent/ACP 壳子入列，`aox` 零云端密钥）。本协议本体保持开源中立，只引用抽象生态位、能力评级与复杂度门槛，绝不写死具体模型版本号；全部默认生态位与能力画像位于 [registry/providers.json](registry/providers.json)，个人红线通过 `presets/` → 本机 `policy.json` 叠加，本机无额度接口、多模型壳子登记、能力校准与生态位替代持久化于本机 `local_config.json`。
 
@@ -71,6 +71,7 @@ description: >-
    - **多模型 Agent 壳子登记（`agents`）**：坚持强 Agent 化约束——无原生 CLI 的纯模型须装入成熟 ACP 壳子（如 `OpenCode` / `dsh`）并由壳子自身管理 API 认证与缓存，`aox` 仅通过 `config agent add <cli_id> <model>` 登记其托管模型 ID（零密钥落盘），即可自动入列参与评级、门禁与调度。
    - **模型当前能力校准（`modelRatings`）**：优先级高于外部权威榜缓存；遇到刚发布未上榜的新模型或某模型近期异常需踢出复杂工作时，随时通过 `config rate set` 校准其智力分、4 项倾向（`reasoning`/`coding`/`writing`/`search`）或 `maxComplexity`（陌生未知且未上榜模型默认保守按 `B/medium` 准入，不自动放进复杂位）。
    - **可替代生态位（`niches`）**：为受影响生态位设定有序替代者（模型、通道通配、`local-worker` 仅限只读低复杂位、或 `coordinator-native` 主控直出）；绑定复杂位时默认校验能力门槛（除非显式 `--force`）。
+   - **跨设备安全追新偏好（`preferences.autoUpdate`）**：默认 `notify`（仅零阻塞读本机 12 小时缓存提示有新版，不自动改仓）；开启 `stable`（追最新稳定 Release Tag）或 `main` 后，可通过 `update --auto`（及可选 OS 轻量定时任务）在干净主干上走隔离 `git archive` 预检 `self-check`（不通过绝不动 `HEAD`）+ `--ff-only` 合并 + 自动全机 `sync --apply`（局部同步失败可幂等续修），断网与脏工作区均静默跳过；`off` 彻底关闭探测。主控在 `show` / `assess` / `plan` 中看到 `updateNotice.updateAvailable=true` 时，若本机为 `stable`/`main` 可先跑 `update --auto`，若为 `notify` 仅在回复末尾轻提一句新版本即可。
 
 ---
 
@@ -85,8 +86,8 @@ description: >-
 ## 四、确定性引擎入口（成熟桌面端 Codex / Antigravity / Claude Code / OpenCode 直调，T3 端内按需调用）
 
 ```bash
-# 基础观测、规划、热故障转移、冷却管理、配置与单任务派发（离开 T3 时自动通过宿主环境变量识别主控，亦可用 --host 覆盖）
-python -B -X utf8 <skill_dir>/engine/cli.py <bench|assess|plan|failover|cooldown|config|setup|show|preset|resolve|run|local|diff|snapshot|recover|sync|doctor>
+# 基础观测、规划、热故障转移、冷却管理、安全自更、配置与单任务派发（离开 T3 时自动通过宿主环境变量识别主控，亦可用 --host 覆盖）
+python -B -X utf8 <skill_dir>/engine/cli.py <bench|assess|plan|failover|cooldown|update|config|setup|show|preset|resolve|run|local|diff|snapshot|recover|sync|doctor>
 
 # 非 T3 桌面端并发多路派单（支持突破 4 路与同厂牌多实例并发，stdin 管道免写临时文件；并行写须带 contract 与 acceptance）
 python -B -X utf8 <skill_dir>/engine/cli.py run --plan - <<'JSON'

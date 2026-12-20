@@ -1,4 +1,4 @@
-# aox · Agent Orchestration Matrix（v0.6.0）
+# aox · Agent Orchestration Matrix（v0.7.0）
 
 [![CI](https://github.com/larkinlai666-cmd/aox/actions/workflows/ci.yml/badge.svg)](https://github.com/larkinlai666-cmd/aox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -32,16 +32,16 @@ git clone https://github.com/larkinlai666-cmd/aox.git
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File <aox_dir>/bin/install.ps1
-# 可选：同时激活某套预设策略（如 agy-codex-opus 或 local-first）
-powershell -ExecutionPolicy Bypass -File <aox_dir>/bin/install.ps1 -Preset agy-codex-opus
+# 可选：同时激活预设策略，并为本机开启 12h 稳定版自动追新（默认仅提示 notify）
+powershell -ExecutionPolicy Bypass -File <aox_dir>/bin/install.ps1 -Preset agy-codex-opus -AutoUpdate stable
 ```
 
 ### macOS / Linux
 
 ```bash
 bash <aox_dir>/bin/install.sh
-# 可选：同时激活预设策略
-bash <aox_dir>/bin/install.sh --preset agy-codex-opus
+# 可选：同时激活预设策略，并为本机开启 12h 稳定版自动追新（默认仅提示 notify）
+bash <aox_dir>/bin/install.sh --preset agy-codex-opus --auto-update stable
 ```
 
 ## 常用命令
@@ -92,6 +92,14 @@ python -B -X utf8 engine/cli.py local batch --input <items.json> --instruction "
 python -B -X utf8 engine/cli.py resolve --input <caps.json> --roles advisor,builder-fast,review
 python -B -X utf8 engine/cli.py sync --apply
 python -B -X utf8 engine/cli.py doctor --json
+
+# 8. 跨设备版本自检、五道护栏一键安全升级与可选定时自动追新
+python -B -X utf8 engine/cli.py update --check
+python -B -X utf8 engine/cli.py update                      # 默认追最新稳定 Release Tag（干净 main + 隔离预检 self-check + ff-only + 自动 sync）
+python -B -X utf8 engine/cli.py update --channel main       # 或按需追 origin/main 最新提交
+python -B -X utf8 engine/cli.py config auto-update stable   # 本机开启自动追新（notify / stable / main / off）
+python -B -X utf8 engine/cli.py update --install-schedule   # 可选：注册本机 12h 轻量定时任务（macOS LaunchAgent / Win 计划任务 / Linux systemd）
+python -B -X utf8 engine/cli.py update --uninstall-schedule
 ```
 
 ## 自定义本地模型端点
@@ -121,7 +129,9 @@ $env:AOX_LOCAL_ENDPOINTS = "http://127.0.0.1:8000"
 
 ## 升级与数据保鲜机制
 
-- **代码与协议本体（显式本地升级，绝不后台静默拉取远端代码）**：各 Agent 读取已同步到本机 skills 目录的本地版本；升级时在克隆仓运行 `git pull` + `bin/install.sh`（或 `bin/install.ps1` / `engine/cli.py sync --apply`）。Layer 2 本机配置（`local_config.json`、`policy.json`、`benchmark_cache.json`）在升级与切换预设时完整保留。
+- **代码与协议本体（默认只提示 + 本机显式开启五道护栏自动追新）**：
+  - 开源默认 `autoUpdate = "notify"`：高频 `assess` / `plan` / `run` **永远 0 联网**，仅读取本机 `update_check.json` 12 小时轻量缓存并透出 `updateNotice`；`aox update --check` 以 3 秒短超时查官方 GitHub Latest Release（断网静默跳过）。
+  - 执行 `aox update`（或开启 `aox config auto-update stable` + `aox update --install-schedule` 定期跑 `aox update --auto`）内置 **5 道防爆护栏**：① 脏工作区自动跳过（保护本地开发）；② 非 `main` 分支与非加密/不受信任远端自动跳过；③ 严格 `--ff-only` 追最新主干稳定 Release Tag（支持远端标签重打、绝不强覆盖未推送提交）；④ 合并前先通过 `git archive` 在干净隔离临时目录对目标提交跑 `self-check`，不通过**绝不动 `HEAD`**（免疫仓库内 `__pycache__`/`.venv` 误报，消除硬回滚风险）；⑤ 合并后自动执行 `sync --apply` 同步本机全部技能目录（若局部同步失败返回 `SYNC_PARTIAL` 并在下次 `update` 幂等自愈），Layer 2 本机配置（`local_config.json`、`policy.json`、`benchmark_cache.json`、`state.json`）100% 保留。
 - **外部评测榜数据（按需/定时保鲜，只读纯数据）**：运行 `engine/cli.py bench refresh` 从官方零 Key 源刷新本机 `benchmark_cache.json`（默认 7 天 TTL，超时自动退回仓库内置离线快照）；可安全接入定时巡检任务自动保鲜。
 
 ## 本地回归测试

@@ -8,6 +8,7 @@ from .state import atomic_json, file_lock, state_dir
 
 SCHEMA = "aox-local-config/4"
 VALID_QUOTA_STATUSES = ("available", "limited", "no_quota", "disabled")
+VALID_AUTO_UPDATE_MODES = ("notify", "stable", "main", "off")
 BLOCKING_STATUSES = frozenset({"no_quota", "disabled"})
 VALID_NICHE_MODES = ("fallback", "override")
 SPECIAL_KINDS = frozenset({"coordinator-native", "local-worker"})
@@ -138,6 +139,7 @@ def default_local_config():
             "preferHeterogeneous": True,
             "preserveLimitedForPrimary": True,
             "enforceComplexityGates": True,
+            "autoUpdate": "notify",
         },
     }
 
@@ -345,6 +347,8 @@ def validate_local_config(data, registry=None):
             or not isinstance(ratings, dict) or not isinstance(agents, dict)
             or not isinstance(prefs, dict)):
         raise ValueError("Invalid local_config sections")
+    if "autoUpdate" in prefs and prefs["autoUpdate"] not in VALID_AUTO_UPDATE_MODES:
+        raise ValueError(f"Invalid autoUpdate preference {prefs['autoUpdate']!r}; expected one of {VALID_AUTO_UPDATE_MODES}")
     for cli_id, entries in agents.items():
         if not isinstance(cli_id, str) or not cli_id.strip() or not _SAFE_TOKEN.fullmatch(cli_id.strip()):
             raise ValueError(f"Invalid agent harness cliId: {cli_id!r}")
@@ -869,6 +873,17 @@ def clear_agent_models(cli_id, *, registry=None):
 
     cfg = _update_local_config(mutate)
     return cid, existed[0], cfg
+
+
+def set_auto_update_mode(mode):
+    if mode not in VALID_AUTO_UPDATE_MODES:
+        raise ValueError(f"autoUpdate mode must be one of {VALID_AUTO_UPDATE_MODES}")
+
+    def mutate(cfg):
+        cfg.setdefault("preferences", {})["autoUpdate"] = mode
+
+    cfg = _update_local_config(mutate)
+    return mode, cfg
 
 
 def reset_local_config():
